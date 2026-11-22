@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Novavero-AI/nova-cache/actions/workflows/ci.yml/badge.svg)](https://github.com/Novavero-AI/nova-cache/actions/workflows/ci.yml)
 [![Hackage](https://img.shields.io/hackage/v/nova-cache.svg)](https://hackage.haskell.org/package/nova-cache)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Novavero-AI/nova-cache/blob/main/LICENSE)
 
 nova-cache implements the Nix binary cache protocol in Haskell: nix-base32,
 NAR serialization (whole-tree and streaming), narinfo parsing, store paths,
@@ -223,11 +223,12 @@ curl -fsS -X POST -H "$auth" https://cache.example/reclaim           # remove
 
 ### Public cache
 
-A public instance runs at `cache.novavero.ai`. It serves the sources
-nova-nix's Windows packages are built from and the closure of its Windows
-`hello` recipe, which nova-nix's CI publishes on every push to its main
-branch. To use it from Nix, add it to `/etc/nix/nix.conf`. On a multi-user
-install, Nix ignores substituters set by users it does not trust.
+A public instance runs at `cache.novavero.ai`. nova-nix's CI publishes to it
+from nova-nix's main branch: the toolchain nova-nix's Windows package set
+builds from stage0-pe32's 1,623-byte seed, the closure of nova-nix's Windows
+`hello` recipe, and every source that package set fetches. To use it from
+Nix, add it to `/etc/nix/nix.conf`. On a multi-user install, Nix ignores
+substituters set by users it does not trust.
 
 ```
 extra-substituters = https://cache.novavero.ai
@@ -246,4 +247,6 @@ cabal test -f server --enable-tests --ghc-options="-Werror"
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See
+[LICENSE](https://github.com/Novavero-AI/nova-cache/blob/main/LICENSE) and
+[NOTICE](https://github.com/Novavero-AI/nova-cache/blob/main/NOTICE).
