@@ -9,6 +9,10 @@
 -- memory is bounded by the largest structural wire string
 -- ('maxWireStringBytes'), never by archive or file size.
 --
+-- 'narStream' parses an archive that is the whole input.  'narPrefix'
+-- parses one that more input follows, as a NAR is followed by the rest
+-- of a stream it is sent in, and finishes with the bytes after it.
+--
 -- The grammar lives here once: 'NovaCache.NAR.deserialise' is the
 -- whole-input instantiation of this machine, and the serialiser draws
 -- its wire vocabulary from the exports below, so the two directions
@@ -21,6 +25,7 @@ module NovaCache.NAR.Stream
     NarStep (..),
     narStream,
     narStreamBounded,
+    narPrefix,
     maxWireStringBytes,
 
     -- * Entry-name safety
@@ -137,21 +142,23 @@ data NarEvent
   | EventDirectoryEnd
   deriving (Eq, Show)
 
--- | The machine's outward face.  Drive it by pattern matching: hand
--- 'NarAwait' the next chunk (the empty string means end of input, the
--- same convention as 'NovaCache.Store.writeNarStreaming' consumes), and
--- read events off 'NarYield' as they complete.  'NarDone' confirms the
--- archive ended exactly at the root node's close; anything else that
--- can go wrong is a 'NarFail'.
-data NarStep
-  = NarAwait !(ByteString -> NarStep)
+-- | The machine's outward face, finishing with a result of type @r@.
+-- Drive it by pattern matching: hand 'NarAwait' the next chunk (the
+-- empty string means end of input, the same convention as
+-- 'NovaCache.Store.writeNarStreaming' consumes), and read events off
+-- 'NarYield' as they complete.  'NarDone' ends a parse that succeeded:
+-- from 'narStream' it confirms the archive ended exactly at the root
+-- node's close, and from 'narPrefix' it carries the input after that
+-- close.  Anything else that can go wrong is a 'NarFail'.
+data NarStep r
+  = NarAwait !(ByteString -> NarStep r)
   | -- | The continuation is deliberately lazy: yielding is what hands
     -- control back to the consumer, and a strict field would force
     -- each step's successor at construction, materializing the whole
     -- fed chunk's event chain before the consumer acts on the first
     -- event.  Do not add a bang.
-    NarYield !NarEvent NarStep
-  | NarDone
+    NarYield !NarEvent (NarStep r)
+  | NarDone !r
   | NarFail !String
 
 -- | The bound 'narStream' places on structural wire strings - tokens,
@@ -163,10 +170,23 @@ data NarStep
 maxWireStringBytes :: Word64
 maxWireStringBytes = 65536
 
--- | The parser, positioned at the start of an archive, holding
--- 'maxWireStringBytes' over structural strings.
-narStream :: NarStep
+-- | The parser for an archive that is the whole input, positioned at
+-- its start, holding 'maxWireStringBytes' over structural strings.
+-- After the root node's close it awaits the end of input, and any byte
+-- before that end fails the parse.
+narStream :: NarStep ()
 narStream = narStreamBounded maxWireStringBytes
+
+-- | The parser for an archive that more input follows, positioned at
+-- its start, holding 'maxWireStringBytes' over structural strings.  It
+-- finishes at the root node's close, without awaiting more input, with
+-- the input after that close: a suffix of the last chunk fed, so the
+-- archive is every byte fed before that suffix.  Upstream reads a NAR
+-- from a stream the same way, stopping at the root node's close and
+-- leaving what follows to the stream's next reader.  The end of input
+-- before that close fails the parse, as for 'narStream'.
+narPrefix :: NarStep ByteString
+narPrefix = archive maxWireStringBytes NarDone
 
 -- | The largest structural-string bound 'narStreamBounded' honors:
 -- the ceiling of 'Int' less alignment headroom, so a payload at the
@@ -181,32 +201,39 @@ structuralBoundCeiling =
 
 -- | A parse state waiting for its share of the input: apply it to the
 -- unconsumed bytes to proceed.
-type Continue = ByteString -> NarStep
+type Continue r = ByteString -> NarStep r
 
 -- | 'narStream' with the structural-string bound explicit.
 -- 'NovaCache.NAR.deserialise' passes its whole input's length - a
 -- string cannot outgrow its container, so the strict parser accepts
 -- exactly what it always accepted - while streaming callers keep the
 -- documented default.
-narStreamBounded :: Word64 -> NarStep
-narStreamBounded bound =
-  expectWire limited "archive magic" tokMagic (parseNode limited archiveEnd) BS.empty
+narStreamBounded :: Word64 -> NarStep ()
+narStreamBounded bound = archive bound archiveEnd
+  where
+    archiveEnd leftover
+      | BS.null leftover = NarAwait confirm
+      | otherwise = NarFail trailingBytes
+    confirm chunk
+      | BS.null chunk = NarDone ()
+      | otherwise = NarFail trailingBytes
+    trailingBytes = "trailing bytes after NAR root node"
+
+-- | Parse the archive magic and the root node, holding structural
+-- strings to the bound, then continue with the input after the root
+-- node's close.
+archive :: Word64 -> Continue r -> NarStep r
+archive bound k =
+  expectWire limited "archive magic" tokMagic (parseNode limited k) BS.empty
   where
     -- Declared lengths are compared in Word64 and narrowed only below
     -- the bound; 'wireString' then demands the narrowed length plus
     -- its padding in Int, so the bound must sit far enough below Int's
     -- ceiling that the padded sum cannot wrap.
     limited = min bound structuralBoundCeiling
-    archiveEnd leftover
-      | BS.null leftover = NarAwait confirm
-      | otherwise = NarFail trailingBytes
-    confirm chunk
-      | BS.null chunk = NarDone
-      | otherwise = NarFail trailingBytes
-    trailingBytes = "trailing bytes after NAR root node"
 
 -- | Parse one node and continue.
-parseNode :: Word64 -> Continue -> Continue
+parseNode :: Word64 -> Continue r -> Continue r
 parseNode bound k =
   expectWire bound "node opening" tokLParen
     $ expectWire bound "type keyword" tokType
@@ -220,7 +247,7 @@ parseNode bound k =
 
 -- | Parse a regular file node: optional executable flag, then contents
 -- streamed through as chunk events.
-parseRegular :: Word64 -> Continue -> Continue
+parseRegular :: Word64 -> Continue r -> Continue r
 parseRegular bound k = wireString bound "regular-node keyword" body
   where
     body tok
@@ -249,7 +276,7 @@ parseRegular bound k = wireString bound "regular-node keyword" body
 
 -- | Yield contents slices until the declared size is consumed.  Slices
 -- are substrings of the fed chunks; nothing accumulates.
-streamContents :: Word64 -> Continue -> Continue
+streamContents :: Word64 -> Continue r -> Continue r
 streamContents remaining k leftover
   | remaining == 0 = k leftover
   | BS.null leftover = NarAwait feed
@@ -266,7 +293,7 @@ streamContents remaining k leftover
 
 -- | Parse a symlink node.  The target is carried verbatim: upstream
 -- imposes no text encoding on it.
-parseSymlink :: Word64 -> Continue -> Continue
+parseSymlink :: Word64 -> Continue r -> Continue r
 parseSymlink bound k =
   expectWire bound "target keyword" tokTarget $
     wireString bound "symlink target" $ \target ->
@@ -275,7 +302,7 @@ parseSymlink bound k =
 
 -- | Parse a directory node: entries validated name by name as they
 -- open, so a consumer can act on each entry before the next arrives.
-parseDirectory :: Word64 -> Continue -> Continue
+parseDirectory :: Word64 -> Continue r -> Continue r
 parseDirectory bound k leftover =
   NarYield EventDirectoryBegin (entries Nothing leftover)
   where
@@ -348,7 +375,7 @@ isWindowsHazardName name =
 -- refusing a declared length over the bound before allocating for it.
 -- For structural strings only; file contents go through
 -- 'streamContents'.
-wireString :: Word64 -> String -> (ByteString -> Continue) -> Continue
+wireString :: Word64 -> String -> (ByteString -> Continue r) -> Continue r
 wireString bound what k = exactly lengthPrefixBytes ("length of " ++ what) withLength
   where
     withLength lenBytes =
@@ -378,7 +405,7 @@ wireString bound what k = exactly lengthPrefixBytes ("length of " ++ what) withL
                         | otherwise -> k payload
 
 -- | Read a wire string and require an exact token.
-expectWire :: Word64 -> String -> ByteString -> Continue -> Continue
+expectWire :: Word64 -> String -> ByteString -> Continue r -> Continue r
 expectWire bound what expected k = wireString bound what check
   where
     check got
@@ -388,7 +415,7 @@ expectWire bound what expected k = wireString bound what check
 -- | Demand exactly @n@ bytes, awaiting more chunks as needed, then
 -- continue with them and the leftover.  Held chunks concatenate once,
 -- so pathological chunking costs linear work, not quadratic.
-exactly :: Int -> String -> (ByteString -> Continue) -> Continue
+exactly :: Int -> String -> (ByteString -> Continue r) -> Continue r
 exactly n what k leftover = go [leftover] (BS.length leftover)
   where
     go !heldRev !heldLen
@@ -401,7 +428,7 @@ exactly n what k leftover = go [leftover] (BS.length leftover)
             else go (chunk : heldRev) (heldLen + BS.length chunk)
 
 -- | Fail from any position that still owes the machine a continuation.
-failWith :: String -> Continue
+failWith :: String -> Continue r
 failWith err _ = NarFail err
 
 nonzeroPadding :: String
