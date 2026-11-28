@@ -201,6 +201,7 @@ test-suite nova-cache-test
     , containers          >= 0.6 && < 0.9
     , crypton             >= 1.1 && < 2
     , directory           >= 1.3.1.0 && < 1.4
+    , filepath            >= 1.4.100 && < 1.6
     , http-types          >= 0.12 && < 0.13
     , nova-cache
     -- 2.12 dropped InsufficientCoverage, leaving the four Result
