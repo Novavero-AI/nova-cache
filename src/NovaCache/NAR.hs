@@ -58,9 +58,10 @@ import NovaCache.NAR.Stream
   ( NarEvent (..),
     NarStep (..),
     isWindowsHazardName,
+    narMaxDepth,
     narPad,
     narPadOf,
-    narStreamBounded,
+    narStream,
     tokContents,
     tokDirectory,
     tokEntry,
@@ -114,7 +115,11 @@ data NarEntry
 -- Serialization (pure Builder pipeline)
 -- ---------------------------------------------------------------------------
 
--- | Serialise a 'NarEntry' to NAR binary format.
+-- | Serialise a 'NarEntry' to NAR binary format.  Any tree serialises,
+-- including one 'deserialise' refuses: a name the grammar refuses, a
+-- name, a symlink target or a nesting past the limits
+-- "NovaCache.NAR.Stream" holds archives to, or a symlink target that
+-- is empty or holds NUL.
 serialise :: NarEntry -> ByteString
 serialise = BL.toStrict . B.toLazyByteString . buildArchive
 
@@ -178,14 +183,12 @@ narStr bs =
 
 -- | Deserialise NAR binary format to a 'NarEntry'.
 --
--- Drives "NovaCache.NAR.Stream" over the whole input, folding its
--- events back into a tree.  The structural-string bound is the input's
--- own length - a wire string cannot outgrow its container - so this
--- accepts exactly what the dedicated whole-input parser accepted,
--- with no extra ceiling.  Contents events are slices of the input, so
+-- Drives 'narStream' over the whole input, folding its events back
+-- into a tree, so it accepts exactly the archives that parser accepts,
+-- limits included.  Contents events are slices of the input, so
 -- single-chunk files rebuild by sharing, not copying.
 deserialise :: ByteString -> Either String NarEntry
-deserialise input = drive True (narStreamBounded (fromIntegral (BS.length input))) [] Nothing
+deserialise input = drive True narStream [] Nothing
   where
     drive !firstFeed step !stack !root = case step of
       NarFail err -> Left err
@@ -211,7 +214,7 @@ data BuildFrame
 
 -- | Apply one event to the frame stack.  The machine already validated
 -- the grammar, so the mismatch arms are unreachable through
--- 'narStreamBounded'; they fail closed rather than building partially.
+-- 'narStream'; they fail closed rather than building partially.
 applyEvent :: NarEvent -> [BuildFrame] -> Maybe NarEntry -> Either String ([BuildFrame], Maybe NarEntry)
 applyEvent event stack root = case (event, stack) of
   (EventRegularBegin isExec _declaredSize, _) ->
@@ -412,8 +415,12 @@ defaultSerialiseOptions =
 -- classifies each path as regular file, directory, or symlink and
 -- delegates to pure constructors.  Any other type (a FIFO, a socket, a
 -- device) is refused with the 'IOException' @file \'\<path\>\' has an
--- unsupported type@, as upstream's dump refuses it.  A failure of an
--- access 'WalkAccess' names throws t'NarWalkError'.
+-- unsupported type@, as upstream's dump refuses it.  So is an entry
+-- 'narMaxDepth' levels below the root, before its status is read, with
+-- @path \'\<path\>\' exceeds maximum NAR directory depth of 64@, as
+-- upstream's dump refuses it and as no parser here would accept its
+-- archive.  A failure of an access 'WalkAccess' names throws
+-- t'NarWalkError'.
 serialiseFromPath :: FilePath -> IO NarEntry
 serialiseFromPath = serialiseFromPathOpts defaultSerialiseOptions
 
@@ -424,20 +431,22 @@ serialiseFromPathWith mode = serialiseFromPathOpts defaultSerialiseOptions {soCa
 
 -- | 'serialiseFromPath' with every knob explicit.
 serialiseFromPathOpts :: SerialiseOptions -> FilePath -> IO NarEntry
-serialiseFromPathOpts opts path = walkPath opts =<< encodeFS path
+serialiseFromPathOpts opts path = walkPath opts 0 =<< encodeFS path
 
--- | Walk one platform-native path.  The walk runs on 'OsPath' so child
--- names reach the archive byte-true ('osPathBytes'); only the root
--- enters as 'FilePath', and the root's own name never appears in a
--- NAR.
-walkPath :: SerialiseOptions -> OsPath -> IO NarEntry
-walkPath opts path = do
-  kind <- entryType path
-  case kind of
-    RegularEntry -> buildRegularFile (soExecBit opts) path
-    DirectoryEntry -> buildDirectory opts path
-    SymlinkEntry -> NarSymlink <$> (symlinkTargetBytes =<< accessing WalkReadLink path (getSymbolicLinkTarget path))
-    UnsupportedEntry -> unsupportedType path
+-- | Walk one platform-native path at the given depth below the root.
+-- The walk runs on 'OsPath' so child names reach the archive byte-true
+-- ('osPathBytes'); only the root enters as 'FilePath', and the root's
+-- own name never appears in a NAR.
+walkPath :: SerialiseOptions -> Int -> OsPath -> IO NarEntry
+walkPath opts depth path
+  | depth >= narMaxDepth = tooDeep path
+  | otherwise = do
+      kind <- entryType path
+      case kind of
+        RegularEntry -> buildRegularFile (soExecBit opts) path
+        DirectoryEntry -> buildDirectory opts depth path
+        SymlinkEntry -> NarSymlink <$> (symlinkTargetBytes =<< accessing WalkReadLink path (getSymbolicLinkTarget path))
+        UnsupportedEntry -> unsupportedType path
 
 -- | An entry's type as the walk reads it: one of the three a NAR holds,
 -- or any other (a FIFO, a socket, a device).
@@ -487,14 +496,22 @@ unsupportedType path = do
   shownPath <- decodeFS path
   fail ("file '" ++ shownPath ++ "' has an unsupported type")
 
--- | Build a directory entry by recursively walking children.
-buildDirectory :: SerialiseOptions -> OsPath -> IO NarEntry
-buildDirectory opts path = do
+-- | Refuse an entry 'narMaxDepth' levels below the root, in upstream's
+-- words: its archive would not parse.
+tooDeep :: OsPath -> IO a
+tooDeep path = do
+  shownPath <- decodeFS path
+  fail ("path '" ++ shownPath ++ "' exceeds maximum NAR directory depth of " ++ show narMaxDepth)
+
+-- | Build a directory entry at the given depth by recursively walking
+-- children.
+buildDirectory :: SerialiseOptions -> Int -> OsPath -> IO NarEntry
+buildDirectory opts depth path = do
   resolved <- resolvedDirEntries (soCaseHack opts) path
   NarDirectory <$> traverse walkChild resolved
   where
     walkChild (entryName, diskName) = do
-      entry <- walkPath opts (path </> diskName)
+      entry <- walkPath opts (depth + 1) (path </> diskName)
       pure (entryName, entry)
 
 -- | A directory's children as (NAR name, on-disk name) pairs under the
@@ -768,7 +785,7 @@ tryPull = try
 -- never contents.
 planSegments :: SerialiseOptions -> OsPath -> IO [NarSegment]
 planSegments opts path = do
-  pieces <- planNode opts path
+  pieces <- planNode opts 0 path
   pure (coalesce (PieceBytes (narStr tokMagic) : pieces))
 
 -- | Plan pieces before coalescing: structural builders, or a deferred
@@ -791,23 +808,25 @@ coalesce = go mempty
       let bytes = BL.toStrict (B.toLazyByteString pending)
        in if BS.null bytes then segments else SegmentBytes bytes : segments
 
--- | Plan one node, mirroring 'walkPath'.
-planNode :: SerialiseOptions -> OsPath -> IO [PlanPiece]
-planNode opts path = do
-  kind <- entryType path
-  case kind of
-    RegularEntry -> planRegular (soExecBit opts) path
-    DirectoryEntry -> planDirectory opts path
-    SymlinkEntry -> do
-      target <- symlinkTargetBytes =<< accessing WalkReadLink path (getSymbolicLinkTarget path)
-      pure [PieceBytes (buildNode (NarSymlink target))]
-    UnsupportedEntry -> unsupportedType path
+-- | Plan one node at the given depth, mirroring 'walkPath'.
+planNode :: SerialiseOptions -> Int -> OsPath -> IO [PlanPiece]
+planNode opts depth path
+  | depth >= narMaxDepth = tooDeep path
+  | otherwise = do
+      kind <- entryType path
+      case kind of
+        RegularEntry -> planRegular (soExecBit opts) path
+        DirectoryEntry -> planDirectory opts depth path
+        SymlinkEntry -> do
+          target <- symlinkTargetBytes =<< accessing WalkReadLink path (getSymbolicLinkTarget path)
+          pure [PieceBytes (buildNode (NarSymlink target))]
+        UnsupportedEntry -> unsupportedType path
 
 -- | Plan a directory.  Children are ordered by their NAR-name bytes -
 -- the same order 'buildNode' emits - not by on-disk order, which can
 -- differ on Windows where 'OsPath' sorts by UTF-16 units.
-planDirectory :: SerialiseOptions -> OsPath -> IO [PlanPiece]
-planDirectory opts path = do
+planDirectory :: SerialiseOptions -> Int -> OsPath -> IO [PlanPiece]
+planDirectory opts depth path = do
   resolved <- resolvedDirEntries (soCaseHack opts) path
   children <- traverse planChild (sortBy (comparing fst) resolved)
   pure
@@ -817,7 +836,7 @@ planDirectory opts path = do
     )
   where
     planChild (entryName, diskName) = do
-      node <- planNode opts (path </> diskName)
+      node <- planNode opts (depth + 1) (path </> diskName)
       pure
         ( PieceBytes
             ( narStr tokEntry

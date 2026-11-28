@@ -43,8 +43,9 @@ import qualified NovaCache.Signing as Signing
 import qualified NovaCache.Store as Store
 import qualified NovaCache.StorePath as StorePath
 import qualified NovaCache.Validate as Validate
-import System.Directory (Permissions, createDirectory, createDirectoryLink, createFileLink, doesDirectoryExist, emptyPermissions, getPermissions, getTemporaryDirectory, listDirectory, readable, removeDirectoryRecursive, removeFile, searchable, setModificationTime, setOwnerExecutable, setOwnerReadable, setOwnerSearchable, setPermissions)
+import System.Directory (Permissions, createDirectory, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, emptyPermissions, getPermissions, getTemporaryDirectory, listDirectory, readable, removeDirectoryRecursive, removeFile, searchable, setModificationTime, setOwnerExecutable, setOwnerReadable, setOwnerSearchable, setPermissions)
 import System.Exit (exitFailure, exitSuccess)
+import System.FilePath ((</>))
 import System.IO (hFlush, stdout)
 import System.IO.Error (ioeGetErrorString, isPermissionError, isUserError, mkIOError, permissionErrorType)
 import qualified System.Info
@@ -693,11 +694,14 @@ caseHackFixture name = do
 -- demands zero padding, so a nonzero byte builds archives the parser
 -- must reject - and 'NAR.serialise' (rightly) cannot produce them.
 narWireStr :: Word8 -> ByteString -> ByteString
-narWireStr padByte str = lenLE <> str <> BS.replicate padLen padByte
+narWireStr padByte str = word64LEBytes (fromIntegral n) <> str <> BS.replicate padLen padByte
   where
     n = BS.length str
-    lenLE = BS.pack [fromIntegral ((n `shiftR` (8 * i)) .&. 0xff) | i <- [0 .. 7]]
     padLen = (8 - n `mod` 8) `mod` 8
+
+-- | A wire length prefix: eight bytes, little-endian.
+word64LEBytes :: Word64 -> ByteString
+word64LEBytes n = BS.pack [fromIntegral ((n `shiftR` (8 * i)) .&. 0xff) | i <- [0 .. 7 :: Int]]
 
 -- | A directory NAR whose entries arrive out of sorted order - again not
 -- producible via 'NAR.serialise', which sorts on write.
@@ -744,12 +748,56 @@ badPaddingNar =
 -- | Drive the streaming parser over the given chunks (all non-empty),
 -- then signal end of input, collecting events.
 runStream :: [ByteString] -> Either String [Stream.NarEvent]
-runStream = runStreamFrom Stream.narStream
+runStream chunks = drivenEvents <$> driveChunks Stream.narStream chunks
 
--- | 'runStream' from an explicitly constructed machine, for tests that
--- need a bound other than the default.
-runStreamFrom :: Stream.NarStep () -> [ByteString] -> Either String [Stream.NarEvent]
-runStreamFrom start chunks = drivenEvents <$> driveChunks start chunks
+-- | What each NAR reader makes of one whole input: 'NAR.deserialise',
+-- 'Stream.narStream', and 'Stream.narPrefix' with nothing after it.
+readersOn :: ByteString -> [Either String ()]
+readersOn bytes =
+  [ void (NAR.deserialise bytes),
+    void (runStream [bytes]),
+    void (driveChunks Stream.narPrefix [bytes])
+  ]
+
+-- | Assert that every NAR reader makes the same of an input.
+assertReaders :: String -> Either String () -> ByteString -> IO Bool
+assertReaders label expected bytes =
+  let outcomes = readersOn bytes
+   in assertEqual label (expected <$ outcomes) outcomes
+
+-- | Each structural string's limit: what the parser calls the string,
+-- the archive's strings before it, and the limit in bytes.
+stringLimits :: [(String, [ByteString], Word64)]
+stringLimits =
+  [ ("archive magic", [], 13),
+    ("type keyword", ["nix-archive-1", "("], 32),
+    ("entry name", ["nix-archive-1", "(", "type", "directory", "entry", "(", "name"], 255),
+    ("symlink target", ["nix-archive-1", "(", "type", "symlink", "target"], 4095),
+    ("executable marker", ["nix-archive-1", "(", "type", "regular", "executable"], 0)
+  ]
+
+-- | Wire strings, each with zero padding, back to back.
+wireTokens :: [ByteString] -> ByteString
+wireTokens = BS.concat . map (narWireStr 0)
+
+-- | A regular file to nest.
+leafFile :: NAR.NarEntry
+leafFile = NAR.NarRegular False "x"
+
+-- | A node below @depth@ directories named @d@, the outermost the
+-- root, so the node sits at that depth.
+nestedIn :: Int -> NAR.NarEntry -> NAR.NarEntry
+nestedIn depth leaf = foldr (\_ inner -> NAR.NarDirectory [("d", inner)]) leaf [1 .. depth]
+
+-- | An archive of directories nested as 'nestedIn' nests them, cut off
+-- just after the node keyword of the entry whose node sits at @depth@.
+chainToNodeKeyword :: Int -> ByteString
+chainToNodeKeyword depth =
+  wireTokens ("nix-archive-1" : concat (replicate depth ["(", "type", "directory", "entry", "(", "name", "d", "node"]))
+
+-- | How every reader refuses a node at depth 64 below entries named @d@.
+depthRefusal :: String
+depthRefusal = "NAR directory nesting exceeds the maximum depth of 64: \"d\""
 
 -- | A parse driven to its end over a list of chunks.
 data Driven r = Driven
@@ -787,7 +835,9 @@ generatedDirectoryWidth :: Int
 generatedDirectoryWidth = 4
 
 -- | Longest generated contents, symlink target or trailing run: three
--- 8-byte wire alignments, so lengths fall on and off a boundary.
+-- 8-byte wire alignments, so lengths fall on and off a boundary.  The
+-- longest name, target and nesting the parser accepts are cases of
+-- their own, not generated.
 generatedBytesMax :: Int
 generatedBytesMax = 24
 
@@ -807,7 +857,7 @@ genNarEntryAt :: Int -> Gen NAR.NarEntry
 genNarEntryAt depth =
   frequency
     [ (2, NAR.NarRegular <$> arbitrary <*> genBytes),
-      (1, NAR.NarSymlink <$> genBytes),
+      (1, NAR.NarSymlink <$> genSymlinkTarget),
       (if depth > 0 then 2 else 1, NAR.NarDirectory <$> genChildren)
     ]
   where
@@ -823,6 +873,12 @@ genBytes :: Gen ByteString
 genBytes = do
   len <- choose (0, generatedBytesMax)
   BS.pack <$> vectorOf len arbitrary
+
+-- | A symlink target the parser accepts: nonempty and free of NUL.
+genSymlinkTarget :: Gen ByteString
+genSymlinkTarget = do
+  len <- choose (1, generatedBytesMax)
+  BS.pack <$> vectorOf len (arbitrary `suchThat` (/= 0x00))
 
 -- | A name the grammar accepts: nonempty, neither @.@ nor @..@, and
 -- free of @/@ and NUL.
@@ -1021,36 +1077,90 @@ testStream =
                     | otherwise = Left "trailing bytes after NAR root node"
                in forAll (genChunking (nar <> trailing)) $ \chunks ->
                     (coalesceChunks <$> runStream chunks) === expected,
-      test "the structural bound applies to streaming, not deserialise" $
-        -- deserialise instantiates the machine with its input's length
-        -- as the bound, so a name this size stays accepted there; the
-        -- streaming default caps structural strings at 64 KiB, for the
-        -- prefix parser as for narStream.
-        let longName = BS.replicate 70000 0x61
-            bytes = NAR.serialise (NAR.NarDirectory [(longName, NAR.NarRegular False "x")])
+      -- Nothing follows each length prefix, so a reader that went on
+      -- to read the string would fail at the end of input instead.
+      test "a string one past its limit is refused from its length prefix by every reader" $
+        and
+          <$> traverse
+            ( \(what, before, limit) ->
+                assertReaders
+                  what
+                  (Left (what ++ ": declared length " ++ show (limit + 1) ++ " exceeds the " ++ show limit ++ "-byte limit"))
+                  (wireTokens before <> word64LEBytes (limit + 1))
+            )
+            stringLimits,
+      test "a keyword at its limit is read and compared" $
+        let keyword = BS.replicate 32 0x61
+         in assertReaders
+              "32-byte keyword"
+              (Left ("expected \"type\", got " ++ show keyword))
+              (wireTokens ["nix-archive-1", "(", keyword]),
+      test "a name, a target and an executable marker at their limits parse" $
+        and
+          <$> traverse
+            (\entry -> assertReaders (show entry) (Right ()) (NAR.serialise entry))
+            [ NAR.NarDirectory [(BS.replicate 255 0x61, NAR.NarRegular False "x")],
+              NAR.NarSymlink (BS.replicate 4095 0x61),
+              NAR.NarRegular True "x"
+            ],
+      test "a name and a target one past their limits are refused" $
+        do
+          nameOk <-
+            assertReaders
+              "256-byte name"
+              (Left "entry name: declared length 256 exceeds the 255-byte limit")
+              (NAR.serialise (NAR.NarDirectory [(BS.replicate 256 0x61, NAR.NarRegular False "x")]))
+          targetOk <-
+            assertReaders
+              "4096-byte target"
+              (Left "symlink target: declared length 4096 exceeds the 4095-byte limit")
+              (NAR.serialise (NAR.NarSymlink (BS.replicate 4096 0x61)))
+          pure (nameOk && targetOk),
+      -- The target is refused once read, before the node's closing,
+      -- so nothing need follow it.
+      test "an empty symlink target or one holding NUL is refused, a one-byte one read on" $
+        let upToTarget target = wireTokens ["nix-archive-1", "(", "type", "symlink", "target", target]
          in do
-              ok1 <- assertTrue "deserialise accepts" (either (const False) (const True) (NAR.deserialise bytes))
-              ok2 <- assertTrue "streaming rejects" (isLeft (runStream [bytes]))
-              ok3 <- assertTrue "the prefix parser rejects" (isLeft (driveChunks Stream.narPrefix [bytes]))
-              pure (ok1 && ok2 && ok3),
+              emptyOk <- assertReaders "empty target" (Left "empty NAR symlink target") (upToTarget "")
+              nulOk <-
+                assertReaders
+                  "NUL in the target"
+                  (Left ("NAR symlink target holds NUL: " ++ show ("a\0b" :: ByteString)))
+                  (upToTarget "a\0b")
+              shortOk <- assertReaders "one-byte target" (Left "unexpected end of NAR: length of node closing") (upToTarget "a")
+              wholeOk <- assertReaders "one-byte target archive" (Right ()) (NAR.serialise (NAR.NarSymlink "a"))
+              pure (emptyOk && nulOk && shortOk && wholeOk),
+      test "a node at depth 63 parses and one at depth 64 is refused" $
+        and
+          <$> sequence
+            [ assertRight "deserialise at depth 63" (nestedIn 63 leafFile) (NAR.deserialise (NAR.serialise (nestedIn 63 leafFile))),
+              assertReaders "depth 63" (Right ()) (NAR.serialise (nestedIn 63 leafFile)),
+              assertReaders "an empty directory at depth 63" (Right ()) (NAR.serialise (nestedIn 63 (NAR.NarDirectory []))),
+              assertReaders "depth 64" (Left depthRefusal) (NAR.serialise (nestedIn 64 leafFile)),
+              assertReaders "an empty directory at depth 64" (Left depthRefusal) (NAR.serialise (nestedIn 64 (NAR.NarDirectory [])))
+            ],
+      -- Upstream refuses the node once its node keyword is read, before
+      -- the node's own opening, so nothing need follow that keyword.
+      test "a node too deep is refused from its entry's node keyword" $
+        do
+          refusedOk <- assertReaders "after the 64th node keyword" (Left depthRefusal) (chainToNodeKeyword 64)
+          readOnOk <- assertReaders "after the 63rd node keyword" (Left "unexpected end of NAR: length of node opening") (chainToNodeKeyword 63)
+          pure (refusedOk && readOnOk),
+      -- A length near Int's ceiling would wrap the padded Int demand
+      -- negative if it were narrowed, reading the string as empty at
+      -- an unmoved position; it is refused from its prefix instead.
+      test "a near-maxBound declared length is refused from its prefix" $
+        let declared = fromIntegral (maxBound :: Int) :: Word64
+         in assertReaders
+              "near-maxBound target length"
+              (Left ("symlink target: declared length " ++ show declared ++ " exceeds the 4095-byte limit"))
+              ( wireTokens ["nix-archive-1", "(", "type", "symlink", "target"]
+                  <> word64LEBytes declared
+                  <> narWireStr 0 ")"
+              ),
       test "a truncated archive fails" $
         let bytes = NAR.serialise (NAR.NarRegular False "some contents here")
          in assertLeft "eof" (runStream [BS.take (BS.length bytes - 9) bytes]),
-      -- Regression: under a huge caller bound, a declared length near
-      -- maxBound Int once wrapped the padded Int demand negative, so
-      -- the machine "read" the string instantly as empty at an unmoved
-      -- position and this archive parsed as a complete empty symlink.
-      -- The parse must fail, as upstream would at end of input.
-      test "a near-maxBound declared length fails under a huge bound" $
-        let declared = fromIntegral (maxBound :: Int) :: Word64
-            lenPrefix = BS.pack [fromIntegral ((declared `shiftR` (8 * i)) .&. 0xff) | i <- [0 .. 7]]
-            bytes =
-              BS.concat (map (narWireStr 0) ["nix-archive-1", "(", "type", "symlink", "target"])
-                <> lenPrefix
-                <> narWireStr 0 ")"
-         in assertLeft
-              "overflowing padded demand"
-              (runStreamFrom (Stream.narStreamBounded (maxBound :: Word64)) [bytes]),
       test "the declared contents size arrives before the bytes" $
         case runStream [NAR.serialise (NAR.NarRegular False (BS.replicate 24 0x2A))] of
           Right (Stream.EventRegularBegin False declared : _) ->
@@ -1248,6 +1358,20 @@ testWalkFailures =
             <$> traverse
               (\(entryPoint, outcome) -> assertEqual (entryPoint ++ " raised") (Just UserInterrupt) (either fromException (const Nothing) outcome))
               outcomes,
+      -- The walk counts depth as the parser does: the root at 0, and
+      -- each entry one deeper than its directory.
+      test "a walk archives an entry 63 levels below the root" $
+        withWalkTree $ \root -> do
+          let parent = foldl (</>) root (replicate 62 "d")
+          createDirectoryIfMissing True parent
+          BS.writeFile (parent </> "f") "x"
+          expectArchive (nestedIn 62 (NAR.NarDirectory [("f", leafFile)])) root,
+      test "a walk refuses an entry 64 levels below the root, naming it" $
+        withWalkTree $ \root -> do
+          let parent = foldl (</>) root (replicate 63 "d")
+          createDirectoryIfMissing True parent
+          BS.writeFile (parent </> "f") "x"
+          expectTooDeep (parent </> "f") root,
       test "a walk failure renders as its IOException, the access as location" $
         let cause = mkIOError permissionErrorType "openBinaryFile" Nothing (Just "/d/tree/sub/locked")
          in assertEqual
@@ -1291,6 +1415,15 @@ expectUnsupportedType path =
     "IOException"
     (\refusal -> (isUserError refusal, ioeGetErrorString refusal))
     (True, "file '" ++ path ++ "' has an unsupported type")
+
+-- | Assert that both entry points refuse a tree with upstream's depth
+-- error, naming the entry.
+expectTooDeep :: FilePath -> FilePath -> IO Bool
+expectTooDeep path =
+  expectWalkRefusal
+    "IOException"
+    (\refusal -> (isUserError refusal, ioeGetErrorString refusal))
+    (True, "path '" ++ path ++ "' exceeds maximum NAR directory depth of 64")
 
 -- | Assert that both entry points archive a path as an entry: the walk
 -- builds the entry itself, and the stream pulls its serialised bytes.
