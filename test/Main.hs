@@ -17,7 +17,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Either (isLeft, isRight)
 import Data.Foldable (toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isSuffixOf, sort)
+import Data.List (isPrefixOf, isSuffixOf, sort)
 import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -48,7 +48,7 @@ import System.Exit (exitFailure, exitSuccess)
 import System.IO (hFlush, stdout)
 import System.IO.Error (ioeGetErrorString, isPermissionError, isUserError, mkIOError, permissionErrorType)
 import qualified System.Info
-import Test.QuickCheck (Args (chatty), Gen, Result (Failure, GaveUp, NoExpectedFailure, Success, output), Testable, arbitrary, choose, elements, forAll, frequency, ioProperty, listOf, listOf1, oneof, property, quickCheckWithResult, stdArgs, sublistOf, suchThat, suchThatMap, vectorOf, (.&&.), (===))
+import Test.QuickCheck (Args (chatty), Gen, Result (Failure, GaveUp, NoExpectedFailure, Success, output), Testable, arbitrary, choose, counterexample, elements, forAll, frequency, ioProperty, listOf, listOf1, oneof, property, quickCheckWithResult, stdArgs, sublistOf, suchThat, suchThatMap, vectorOf, (.&&.), (===))
 #if defined(darwin_HOST_OS)
 import Foreign.C.Error (throwErrnoPathIfMinus1_)
 import Foreign.C.String (CString)
@@ -715,6 +715,19 @@ outOfOrderDirNar =
   where
     entryFor name = ["entry", "(", "name", name, "node", "(", "type", "regular", "contents", "", ")", ")"]
 
+-- | Archives malformed inside the root node: out of order, nonzero
+-- padding, and entry names the grammar refuses.
+malformedArchives :: [ByteString]
+malformedArchives =
+  [ outOfOrderDirNar,
+    badPaddingNar,
+    evil "..",
+    evil "a/b",
+    evil ""
+  ]
+  where
+    evil name = NAR.serialise (NAR.NarDirectory [(name, NAR.NarRegular False "x")])
+
 -- | A regular-file NAR whose contents padding is nonzero.
 badPaddingNar :: ByteString
 badPaddingNar =
@@ -735,16 +748,115 @@ runStream = runStreamFrom Stream.narStream
 
 -- | 'runStream' from an explicitly constructed machine, for tests that
 -- need a bound other than the default.
-runStreamFrom :: Stream.NarStep -> [ByteString] -> Either String [Stream.NarEvent]
-runStreamFrom start chunks = go start chunks []
+runStreamFrom :: Stream.NarStep () -> [ByteString] -> Either String [Stream.NarEvent]
+runStreamFrom start chunks = drivenEvents <$> driveChunks start chunks
+
+-- | A parse driven to its end over a list of chunks.
+data Driven r = Driven
+  { -- | The events, in order.
+    drivenEvents :: ![Stream.NarEvent],
+    -- | What the machine finished with.
+    drivenResult :: !r,
+    -- | The chunks the machine finished without asking for.
+    drivenUnfed :: ![ByteString],
+    -- | The last chunk fed, empty if none was.
+    drivenLastFed :: !ByteString,
+    -- | Whether the machine was told the input had ended.
+    drivenEnded :: !Bool
+  }
+
+-- | Feed the given chunks (all non-empty) to a machine as it awaits
+-- them, signalling end of input only when it awaits after the last.
+driveChunks :: Stream.NarStep r -> [ByteString] -> Either String (Driven r)
+driveChunks start chunks = go start chunks BS.empty False []
   where
-    go step pending acc = case step of
+    go step pending lastFed ended acc = case step of
       Stream.NarFail err -> Left err
-      Stream.NarDone -> Right (reverse acc)
-      Stream.NarYield event continue -> go continue pending (event : acc)
+      Stream.NarDone result -> Right (Driven (reverse acc) result pending lastFed ended)
+      Stream.NarYield event continue -> go continue pending lastFed ended (event : acc)
       Stream.NarAwait continue -> case pending of
-        [] -> go (continue BS.empty) [] acc
-        (chunk : rest) -> go (continue chunk) rest acc
+        [] -> go (continue BS.empty) [] lastFed True acc
+        (chunk : rest) -> go (continue chunk) rest chunk ended acc
+
+-- | Directory depth below the root a generated tree reaches.
+generatedTreeDepth :: Int
+generatedTreeDepth = 3
+
+-- | Most entries a generated directory holds.
+generatedDirectoryWidth :: Int
+generatedDirectoryWidth = 4
+
+-- | Longest generated contents, symlink target or trailing run: three
+-- 8-byte wire alignments, so lengths fall on and off a boundary.
+generatedBytesMax :: Int
+generatedBytesMax = 24
+
+-- | Longest generated entry name.
+generatedNameMax :: Int
+generatedNameMax = 12
+
+-- | A NAR tree of every node kind, as 'NAR.deserialise' returns one:
+-- regular files with and without the executable flag, symlinks, and
+-- directories, empty ones included, nested to 'generatedTreeDepth',
+-- with names unique and in byte order.
+genNarEntry :: Gen NAR.NarEntry
+genNarEntry = genNarEntryAt generatedTreeDepth
+
+-- | 'genNarEntry' with @depth@ directory levels left below the node.
+genNarEntryAt :: Int -> Gen NAR.NarEntry
+genNarEntryAt depth =
+  frequency
+    [ (2, NAR.NarRegular <$> arbitrary <*> genBytes),
+      (1, NAR.NarSymlink <$> genBytes),
+      (if depth > 0 then 2 else 1, NAR.NarDirectory <$> genChildren)
+    ]
+  where
+    genChildren
+      | depth > 0 = do
+          count <- choose (0, generatedDirectoryWidth)
+          names <- Set.toAscList . Set.fromList <$> vectorOf count genEntryName
+          traverse (\name -> (,) name <$> genNarEntryAt (depth - 1)) names
+      | otherwise = pure []
+
+-- | Bytes of a length up to 'generatedBytesMax'.
+genBytes :: Gen ByteString
+genBytes = do
+  len <- choose (0, generatedBytesMax)
+  BS.pack <$> vectorOf len arbitrary
+
+-- | A name the grammar accepts: nonempty, neither @.@ nor @..@, and
+-- free of @/@ and NUL.
+genEntryName :: Gen ByteString
+genEntryName = genName `suchThat` (`notElem` [".", ".."])
+  where
+    genName = do
+      len <- choose (1, generatedNameMax)
+      BS.pack <$> vectorOf len (arbitrary `suchThat` (`notElem` [0x00, 0x2F]))
+
+-- | What follows an archive: nothing, arbitrary bytes, or another
+-- archive.
+genTrailing :: Gen ByteString
+genTrailing =
+  frequency
+    [ (1, pure BS.empty),
+      (3, genBytes),
+      (1, NAR.serialise <$> genNarEntry)
+    ]
+
+-- | Longest piece of a small-piece chunking: one past the 8-byte wire
+-- alignment, so length prefixes and padding straddle chunk boundaries.
+smallChunkMax :: Int
+smallChunkMax = 9
+
+-- | Split bytes into nonempty chunks of arbitrary lengths, mostly short
+-- ones.
+genChunking :: ByteString -> Gen [ByteString]
+genChunking bytes
+  | BS.null bytes = pure []
+  | otherwise = do
+      len <- frequency [(3, choose (1, smallChunkMax)), (1, choose (1, BS.length bytes))]
+      case BS.splitAt len bytes of
+        (piece, rest) -> (piece :) <$> genChunking rest
 
 -- | Entry shapes the chunking-independence test sweeps: every node
 -- kind, empty and aligned contents, nesting, and a non-UTF-8 name.
@@ -849,27 +961,78 @@ testStream =
                   payload
                   (BS.concat [c | Stream.EventRegularChunk c <- events]),
       test "streaming agrees with deserialise on the malformed corpus" $
-        let evil name = NAR.serialise (NAR.NarDirectory [(name, NAR.NarRegular False "x")])
-            malformed =
-              [ outOfOrderDirNar,
-                badPaddingNar,
-                NAR.serialise (NAR.NarRegular False "x") <> "junk1234",
-                evil "..",
-                evil "a/b",
-                evil ""
-              ]
+        let malformed = NAR.serialise (NAR.NarRegular False "x") <> "junk1234" : malformedArchives
             bothReject bytes = isLeft (runStream [bytes]) && isLeft (NAR.deserialise bytes)
          in assertTrue "all rejected by both parsers" (all bothReject malformed),
+      test "narPrefix finishes at the root node's close with the bytes after it" $
+        assertRight
+          "events, what follows, and no wait for the end of input"
+          ( [ Stream.EventRegularBegin False 1,
+              Stream.EventRegularChunk "x",
+              Stream.EventRegularEnd
+            ],
+            "junk1234",
+            False
+          )
+          ( (\run -> (drivenEvents run, drivenResult run, drivenEnded run))
+              <$> driveChunks Stream.narPrefix [NAR.serialise (NAR.NarRegular False "x") <> "junk1234"]
+          ),
+      test "narPrefix rejects the malformed corpus" $
+        assertTrue "all rejected" (all (\bytes -> isLeft (driveChunks Stream.narPrefix [bytes])) malformedArchives),
+      -- The NAR alone is what narStream parses, so its events stand for
+      -- the tree deserialise folds them into.  The prefix parse must
+      -- reproduce them, hand back exactly what follows the archive
+      -- (what it finished with, then the chunks it never asked for),
+      -- never wait for the end of input, and finish with a suffix of
+      -- the last chunk it was fed.
+      test "property: narPrefix parses the archive and hands back what follows, over any chunking" $
+        checkProperty $
+          forAll genNarEntry $ \entry ->
+            forAll genTrailing $ \trailing ->
+              let nar = NAR.serialise entry
+               in forAll (genChunking (nar <> trailing)) $ \chunks ->
+                    case (runStream [nar], driveChunks Stream.narPrefix chunks) of
+                      (Right expected, Right run) ->
+                        NAR.deserialise nar === Right entry
+                          .&&. coalesceChunks (drivenEvents run) === coalesceChunks expected
+                          .&&. drivenResult run <> BS.concat (drivenUnfed run) === trailing
+                          .&&. counterexample "awaited the end of input" (not (drivenEnded run))
+                          .&&. counterexample "finished with bytes not at the end of the last chunk" (drivenResult run `BS.isSuffixOf` drivenLastFed run)
+                      (Left err, _) -> counterexample ("narStream: " ++ err) False
+                      (_, Left err) -> counterexample ("narPrefix: " ++ err) False,
+      -- Every byte of a strict prefix of a valid archive matches that
+      -- archive, so the parse can fail only for want of the rest.
+      test "property: narPrefix fails an archive cut short as truncated, over any chunking" $
+        checkProperty $
+          forAll genNarEntry $ \entry ->
+            let nar = NAR.serialise entry
+             in forAll (choose (0, BS.length nar - 1)) $ \cut ->
+                  forAll (genChunking (BS.take cut nar)) $ \chunks ->
+                    case driveChunks Stream.narPrefix chunks of
+                      Left err -> counterexample err ("unexpected end of NAR" `isPrefixOf` err)
+                      Right _ -> counterexample "parsed a truncated archive" False,
+      test "property: narStream parses an archive alone and refuses any bytes after it, over any chunking" $
+        checkProperty $
+          forAll genNarEntry $ \entry ->
+            forAll genTrailing $ \trailing ->
+              let nar = NAR.serialise entry
+                  expected
+                    | BS.null trailing = coalesceChunks <$> runStream [nar]
+                    | otherwise = Left "trailing bytes after NAR root node"
+               in forAll (genChunking (nar <> trailing)) $ \chunks ->
+                    (coalesceChunks <$> runStream chunks) === expected,
       test "the structural bound applies to streaming, not deserialise" $
         -- deserialise instantiates the machine with its input's length
         -- as the bound, so a name this size stays accepted there; the
-        -- streaming default caps structural strings at 64 KiB.
+        -- streaming default caps structural strings at 64 KiB, for the
+        -- prefix parser as for narStream.
         let longName = BS.replicate 70000 0x61
             bytes = NAR.serialise (NAR.NarDirectory [(longName, NAR.NarRegular False "x")])
          in do
               ok1 <- assertTrue "deserialise accepts" (either (const False) (const True) (NAR.deserialise bytes))
               ok2 <- assertTrue "streaming rejects" (isLeft (runStream [bytes]))
-              pure (ok1 && ok2),
+              ok3 <- assertTrue "the prefix parser rejects" (isLeft (driveChunks Stream.narPrefix [bytes]))
+              pure (ok1 && ok2 && ok3),
       test "a truncated archive fails" $
         let bytes = NAR.serialise (NAR.NarRegular False "some contents here")
          in assertLeft "eof" (runStream [BS.take (BS.length bytes - 9) bytes]),

@@ -189,7 +189,7 @@ deserialise input = drive True (narStreamBounded (fromIntegral (BS.length input)
   where
     drive !firstFeed step !stack !root = case step of
       NarFail err -> Left err
-      NarDone -> case (stack, root) of
+      NarDone () -> case (stack, root) of
         ([], Just entry) -> Right entry
         _ -> Left malformedEventStream
       NarYield event continue -> do
