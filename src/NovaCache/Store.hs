@@ -79,7 +79,7 @@ where
 
 import Control.Concurrent.STM (TVar, atomically, check, modifyTVar', newTVarIO, readTVar, writeTVar)
 import Control.Exception (IOException, bracket_, catch, onException, try, tryJust)
-import Control.Monad (foldM, guard, join)
+import Control.Monad (foldM, guard, join, mfilter)
 import Crypto.Random (getRandomBytes)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -562,16 +562,22 @@ listStagedParts dir = fmap inOrder <$> ifPresent (listDirectory dir)
       let held = Set.fromList [n | Just (PartNumber n) <- map (parsePartNumber . T.pack) entries]
        in [(n, partPath dir n) | n <- takeWhile (`Set.member` held) [1 ..]]
 
+-- | Whether an upload of a NAR by a name 'sanitizePath' admitted can be
+-- staged: its staging directory's name is the NAR's with the id and a
+-- separator before it, held to 'maxFileNameLength'.  No upload of a
+-- longer name is begun, so a request naming one names no upload.
+stageable :: FilePath -> Bool
+stageable safe = uploadIdDigits + 1 + length safe <= maxFileNameLength
+
 -- | Begin a multipart upload of a NAR: an empty staging directory under
 -- @uploads\/@, outside @nar\/@, so nothing an upload holds is served
 -- before 'completeUpload' joins it.  'Nothing' when the name fails
--- 'sanitizePath', or is too long to stage: the directory's name is the
--- NAR's with the id before it.  'createDirectory' fails on a directory
--- that exists, so a drawn id never joins another upload.
+-- 'sanitizePath', or is too long to stage ('stageable').
+-- 'createDirectory' fails on a directory that exists, so a drawn id never
+-- joins another upload.
 beginUpload :: FileStore -> Text -> IO (Maybe UploadId)
-beginUpload fs fileName = traverse begin (sanitizePath fileName >>= stageable)
+beginUpload fs fileName = traverse begin (mfilter stageable (sanitizePath fileName))
   where
-    stageable safe = safe <$ guard (uploadIdDigits + 1 + length safe <= maxFileNameLength)
     begin safe = do
       uid <- newUploadId
       createDirectory (stagingDir fs safe uid)
@@ -606,10 +612,12 @@ data PartWriteResult
 writeUploadPart :: FileStore -> Text -> UploadId -> PartNumber -> Int -> IO ByteString -> IO PartWriteResult
 writeUploadPart fs fileName uid part@(PartNumber n) limit nextChunk = case sanitizePath fileName of
   Nothing -> pure PartBadPath
-  Just safe -> do
-    let dir = stagingDir fs safe uid
-    staged <- listStagedParts dir
-    maybe (pure PartUploadUnknown) (writePart dir) staged
+  Just safe
+    | not (stageable safe) -> pure PartUploadUnknown
+    | otherwise -> do
+        let dir = stagingDir fs safe uid
+        staged <- listStagedParts dir
+        maybe (pure PartUploadUnknown) (writePart dir) staged
   where
     writePart dir parts
       | n > length parts + 1 = pure (PartOutOfOrder (length parts))
@@ -672,10 +680,12 @@ completeUpload :: FileStore -> Text -> UploadId -> Int -> UploadTotals -> IO Com
 completeUpload fs fileName uid limit (UploadTotals (PartNumber declaredParts) declaredSize) =
   case sanitizePath fileName of
     Nothing -> pure CompletionBadPath
-    Just safe -> do
-      let dir = stagingDir fs safe uid
-      staged <- listStagedParts dir
-      maybe (pure CompletionUploadUnknown) (complete safe dir . map snd) staged
+    Just safe
+      | not (stageable safe) -> pure CompletionUploadUnknown
+      | otherwise -> do
+          let dir = stagingDir fs safe uid
+          staged <- listStagedParts dir
+          maybe (pure CompletionUploadUnknown) (complete safe dir . map snd) staged
   where
     complete safe dir parts
       | declaredSize > toInteger limit = pure (CompletionTooLarge declaredSize)
