@@ -85,10 +85,10 @@ import qualified System.OsPath as OP
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import System.Directory.OsPath (doesDirectoryExist, executable, getPermissions, pathIsSymbolicLink)
-import System.IO (Handle, IOMode (ReadMode), hClose, hFileSize, openBinaryFile)
+import System.IO (Handle, IOMode (ReadMode), hClose, hFileSize, openBinaryFile, withBinaryFile)
 #else
 import qualified Data.ByteString.Char8 as BS8
-import System.IO (Handle, IOMode (ReadMode), hClose, hFileSize, latin1, openBinaryFile)
+import System.IO (Handle, IOMode (ReadMode), hClose, hFileSize, latin1, openBinaryFile, withBinaryFile)
 import qualified System.Posix.Files as Posix
 import qualified System.Posix.Files.ByteString as PosixBytes
 #endif
@@ -278,7 +278,7 @@ data WalkAccess
 --
 -- Refusals the walk raises itself rather than an access raising them
 -- (an entry of a type a NAR cannot hold, a case-hack name collision, a
--- file that shrinks while it streams) stay 'IOException's.  The
+-- file that ends before the size its open reported) stay 'IOException's.  The
 -- 'ExecBitResolver' runs outside these accesses, since a caller's
 -- resolver may throw anything, so what a resolver throws arrives as
 -- thrown; that includes the status read 'defaultExecBitResolver'
@@ -419,8 +419,9 @@ defaultSerialiseOptions =
 -- 'narMaxDepth' levels below the root, before its status is read, with
 -- @path \'\<path\>\' exceeds maximum NAR directory depth of 64@, as
 -- upstream's dump refuses it and as no parser here would accept its
--- archive.  A failure of an access 'WalkAccess' names throws
--- t'NarWalkError'.
+-- archive.  A regular file is read for exactly the size its open
+-- reports, and refused if it ends early.  A failure of an access
+-- 'WalkAccess' names throws t'NarWalkError'.
 serialiseFromPath :: FilePath -> IO NarEntry
 serialiseFromPath = serialiseFromPathOpts defaultSerialiseOptions
 
@@ -566,11 +567,12 @@ unhackedDirNames CaseHackEnabled named =
         ((diskA, diskB) : _) -> Left (diskA, diskB)
         [] -> Right resolved
 
--- | Build a regular file entry, checking the executable bit.
+-- | Build a regular file entry, checking the executable bit.  The bit is
+-- read before the contents, as the streaming walk's plan reads it.
 buildRegularFile :: ExecBitResolver -> OsPath -> IO NarEntry
 buildRegularFile resolver path = do
-  contents <- readFileBytes path
   isExec <- resolveExecBit resolver path
+  contents <- readFileBytes path
   pure (NarRegular isExec contents)
 
 -- | Run the resolver on a platform-native path.  The resolver contract
@@ -579,16 +581,29 @@ buildRegularFile resolver path = do
 resolveExecBit :: ExecBitResolver -> OsPath -> IO Bool
 resolveExecBit resolver path = resolver =<< decodeFS path
 
--- | Read a file's contents by platform-native path.  The byte-string
--- file API still takes 'FilePath', so the path bridges through
--- 'decodeFS' - interop with unmigrated APIs is that function's
--- documented purpose, and its contract is the exact round-trip: the
--- reopened path names the same file even when the name has no text
--- decoding.
+-- | Read a regular file's contents by platform-native path: exactly the
+-- size the open handle reports, as upstream's dump reads exactly the size
+-- it recorded (archive.cc), so the size an archive records and the
+-- contents it holds agree.  A file that ends before that size is
+-- refused, and so is an open that finds no regular file, such as a FIFO
+-- swapped in after the walk classified the entry, whose size 'hFileSize'
+-- refuses to read, as the streaming walk refuses both.  The byte-string file API still takes 'FilePath', so the
+-- path bridges through 'decodeFS' - interop with unmigrated APIs is that
+-- function's documented purpose, and its contract is the exact
+-- round-trip: the reopened path names the same file even when the name
+-- has no text decoding.
 readFileBytes :: OsPath -> IO ByteString
 readFileBytes path = do
   shownPath <- decodeFS path
-  accessing WalkReadFile path (BS.readFile shownPath)
+  (size, contents) <-
+    accessing WalkReadFile path $
+      withBinaryFile shownPath ReadMode $ \handle -> do
+        size <- hFileSize handle
+        contents <- BS.hGet handle (fromIntegral size)
+        pure (size, contents)
+  if fromIntegral (BS.length contents) == size
+    then pure contents
+    else ioError (userError ("serialiseFromPath: " ++ shownPath ++ " shrank while it was read"))
 
 -- | The NAR name for one platform-native path component: on POSIX the
 -- raw bytes the filesystem reports, on Windows the UTF-8 encoding of

@@ -1332,6 +1332,26 @@ testWalkFailures =
           createDirectory (root ++ "/sub")
           withFifo pipe $
             expectUnsupportedType pipe root,
+      -- The executable-bit resolver runs between the walk's
+      -- classification of a file and its read, so it can replace the
+      -- file there: the eager walk reads the size at the open, which
+      -- finds no regular file, rather than archiving a FIFO's empty read
+      -- as the file's contents.
+      test "a file replaced by a FIFO after the eager walk classified it is refused at the open" $
+        withWalkTree $ \root -> do
+          let file = root ++ "/file"
+          BS.writeFile file "contents"
+          withFifoAtResolve file $ \resolver -> do
+            outcome <- try (NAR.serialiseFromPathOpts walkOptions {NAR.soExecBit = resolver} root)
+            case outcome of
+              Left failure ->
+                assertEqual
+                  "the access refused, and the entry"
+                  (Just (NAR.WalkReadFile, file))
+                  ((\refusal -> (NAR.nweAccess refusal, NAR.nwePath refusal)) <$> fromException failure)
+              Right entry -> do
+                putStrLn ("    archived " ++ show entry)
+                pure False,
       test "a Unix socket in a tree is refused as an unsupported type" $
         withWalkTree $ \root -> do
           let socketPath = root ++ "/sub/socket"
@@ -1498,6 +1518,24 @@ withFifo _ _ = pure True
 withFifo path check = do
   Posix.createNamedPipe path (Posix.unionFileModes Posix.ownerReadMode Posix.ownerWriteMode)
   check
+#endif
+
+-- | Run a check with an executable-bit resolver that replaces a file by
+-- a FIFO when the walk asks it about that file, which is after the walk
+-- classified the file and before it reads it.  Windows has no FIFO a
+-- directory holds, so the check is skipped there.
+withFifoAtResolve :: FilePath -> (NAR.ExecBitResolver -> IO Bool) -> IO Bool
+#if defined(mingw32_HOST_OS)
+withFifoAtResolve _ _ = pure True
+#else
+withFifoAtResolve file check = check resolve
+  where
+    resolve path
+      | path == file = do
+          removeFile file
+          Posix.createNamedPipe file (Posix.unionFileModes Posix.ownerReadMode Posix.ownerWriteMode)
+          pure False
+      | otherwise = pure False
 #endif
 
 -- | Bind a Unix socket at a path and run a check on the file the bind
