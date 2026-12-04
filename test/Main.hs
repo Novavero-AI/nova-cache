@@ -1342,16 +1342,28 @@ testWalkFailures =
           let file = root ++ "/file"
           BS.writeFile file "contents"
           withFifoAtResolve file $ \resolver -> do
-            outcome <- try (NAR.serialiseFromPathOpts walkOptions {NAR.soExecBit = resolver} root)
-            case outcome of
-              Left failure ->
-                assertEqual
-                  "the access refused, and the entry"
-                  (Just (NAR.WalkReadFile, file))
-                  ((\refusal -> (NAR.nweAccess refusal, NAR.nwePath refusal)) <$> fromException failure)
-              Right entry -> do
-                putStrLn ("    archived " ++ show entry)
-                pure False,
+            outcome <- try (void (NAR.serialiseFromPathOpts walkOptions {NAR.soExecBit = resolver} root))
+            assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) (refusedAccess outcome),
+      -- The walks open a regular file without following a symlink, as
+      -- upstream's dump opens one, so a file replaced by a symlink after
+      -- the walk classified it is refused at the open rather than read
+      -- through the link.
+      test "the eager walk refuses a file replaced by a symlink after it classified it" $
+        withWalkTree $ \root -> do
+          let file = root ++ "/file"
+          BS.writeFile file "contents"
+          BS.writeFile (root ++ "/target") "other"
+          withSymlinkAtResolve file (root ++ "/target") $ \resolver -> do
+            outcome <- try (void (NAR.serialiseFromPathOpts walkOptions {NAR.soExecBit = resolver} root))
+            assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) (refusedAccess outcome),
+      test "the streaming walk refuses a file replaced by a symlink after it planned it" $
+        withWalkTree $ \root -> do
+          let file = root ++ "/file"
+          BS.writeFile file "contents"
+          BS.writeFile (root ++ "/target") "other"
+          withSymlinkAtResolve file (root ++ "/target") $ \resolver -> do
+            outcome <- try (void (NAR.withNarSourceOpts walkOptions {NAR.soExecBit = resolver} root drainSource))
+            assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) (refusedAccess outcome),
       test "a Unix socket in a tree is refused as an unsupported type" $
         withWalkTree $ \root -> do
           let socketPath = root ++ "/sub/socket"
@@ -1537,6 +1549,31 @@ withFifoAtResolve file check = check resolve
           pure False
       | otherwise = pure False
 #endif
+
+-- | Run a check with an executable-bit resolver that replaces a file by a
+-- symlink to another file when the walk asks it about that file, which
+-- is after the walk classified the file and before it opens it.  Windows
+-- opens a file as named, so the check is skipped there.
+withSymlinkAtResolve :: FilePath -> FilePath -> (NAR.ExecBitResolver -> IO Bool) -> IO Bool
+#if defined(mingw32_HOST_OS)
+withSymlinkAtResolve _ _ _ = pure True
+#else
+withSymlinkAtResolve file target check = check resolve
+  where
+    resolve path
+      | path == file = do
+          removeFile file
+          createFileLink target file
+          pure False
+      | otherwise = pure False
+#endif
+
+-- | The access and the entry a walk's failure names, when it is a
+-- 'NAR.NarWalkError'.
+refusedAccess :: Either SomeException () -> Maybe (NAR.WalkAccess, FilePath)
+refusedAccess outcome = case outcome of
+  Left failure -> (\refusal -> (NAR.nweAccess refusal, NAR.nwePath refusal)) <$> fromException failure
+  Right () -> Nothing
 
 -- | Bind a Unix socket at a path and run a check on the file the bind
 -- leaves, which outlives the socket.  The walk on Windows reads no
