@@ -3392,6 +3392,19 @@ testMultipartUpload =
           ok1 <- assertEqual "refusal" (HTTP.status400, "invalid path") (statusAndBody resp)
           ok2 <- assertEqual "uploads begun" [] staged
           pure (ok1 && ok2),
+      -- No upload of a name too long to stage is begun, so a part or a
+      -- completion naming one names no upload, before any staging path
+      -- too long to read is built.
+      test "a part or completion naming a NAR too long to stage is 404" $
+        withAuthedServer $ \cfg -> do
+          let tooLong = T.replicate 219 "a" <> ".nar"
+              uploadId = T.replicate 32 "0"
+          responses <-
+            sequence
+              [ putServerPart cfg tooLong uploadId "1" "x",
+                completeServerUpload cfg tooLong uploadId (totalsBody 1 1)
+              ]
+          assertEqual "statuses" [HTTP.status404, HTTP.status404] (map WT.simpleStatus responses),
       test "a request for an upload that is not staged is 404" $
         withAuthedServer $ \cfg -> do
           (_, otherId) <- beginServerUpload cfg "other.nar"
