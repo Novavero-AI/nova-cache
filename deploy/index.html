@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="icon" type="image/svg+xml" href="https://novavero.ai/favicon.svg" />
   <title>cache.novavero.ai - Nix binary cache</title>
-  <meta name="description" content="The Nix binary cache nova-nix's CI publishes to: what it serves and how to use it." />
+  <meta name="description" content="The Nix binary cache the Windows package set nova-pkgs is published to: what it serves and how to use it." />
   <link rel="canonical" href="https://cache.novavero.ai/" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -18,7 +18,7 @@
     <a href="https://novavero.ai/" class="back">&larr; Novavero</a>
     <h1>cache.novavero.ai</h1>
 
-    <p>A Nix binary cache. On every push to main, <a href="https://novavero.ai/docs/nova-nix/">nova-nix</a>'s CI publishes to it what it builds for Windows: GNU Hello with everything its build needs, and the toolchain nova-nix builds from a 1,623-byte seed, with the source archives they come from. A build that names the cache downloads what the cache holds instead of building it.</p>
+    <p>A Nix binary cache. On every push to its main branch, CI publishes to it what the Windows package set <a href="https://github.com/Novavero-AI/nova-pkgs">nova-pkgs</a> builds with <a href="https://novavero.ai/docs/nova-nix/">nova-nix</a>: GNU Hello with everything its build needs, and the toolchain the set builds from a 1,623-byte seed, with the source archives they come from. A build that names the cache downloads what the cache holds instead of building it.</p>
 
     <h2>Use it</h2>
     <p>In <code>nix.conf</code>, or in <code>NIX_CONFIG</code>:</p>
