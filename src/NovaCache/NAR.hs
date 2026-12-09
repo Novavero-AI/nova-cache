@@ -82,10 +82,16 @@ import qualified System.Info
 import System.OsPath (OsPath, decodeFS, encodeFS, (</>))
 import qualified System.OsPath as OP
 #ifdef mingw32_HOST_OS
+import Data.Bits ((.|.))
+import Data.List (isPrefixOf)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import GHC.IO.SubSystem (IoSubSystem (..), ioSubSystem)
 import System.Directory.OsPath (doesDirectoryExist, executable, getPermissions, pathIsSymbolicLink)
-import System.IO (Handle, IOMode (ReadMode), hClose, hFileSize, openBinaryFile)
+import System.IO (Handle, hClose, hFileSize)
+import System.Win32.File (closeHandle, createFile_NoRetry, fILE_ATTRIBUTE_NORMAL, fILE_FLAG_OVERLAPPED, fILE_SHARE_READ, fILE_SHARE_WRITE, gENERIC_READ, oPEN_EXISTING)
+import System.Win32.Info (getFullPathName)
+import System.Win32.Types (hANDLEToHandle)
 #else
 import qualified Data.ByteString.Char8 as BS8
 import System.IO (Handle, hClose, hFileSize, latin1)
@@ -586,10 +592,41 @@ buildRegularFile resolver path = do
 -- symlink among the file's ancestors; this open follows one, so a
 -- directory swapped for a symlink after the walk listed it is still
 -- followed.  The open does not block, so a FIFO swapped in does not wait
--- for a writer.  On Windows the file is opened as named.
+-- for a writer.  On Windows the file is opened as named, through
+-- CreateFileW with the access, sharing and path spelling @base@'s open
+-- uses for a read, so a refusal keeps Windows' own reason: @base@ reports
+-- every error but the few it maps as @EINVAL@, a file antivirus software
+-- blocks among them.
 openWalkedFile :: OsPath -> IO Handle
 #ifdef mingw32_HOST_OS
-openWalkedFile path = decodeFS path >>= \shownPath -> openBinaryFile shownPath ReadMode
+openWalkedFile path = do
+  -- A Windows 'OsPath' is UTF-16, so decoding it is exact.
+  shownPath <- decodeFS path
+  target <- fileNamespacePath shownPath
+  bracketOnError
+    (createFile_NoRetry target gENERIC_READ (fILE_SHARE_READ .|. fILE_SHARE_WRITE) Nothing oPEN_EXISTING attributes Nothing)
+    closeHandle
+    hANDLEToHandle
+  where
+    -- The native I/O manager adopts only a handle opened for overlapped I/O.
+    attributes = case ioSubSystem of
+      IoPOSIX -> fILE_ATTRIBUTE_NORMAL
+      IoNative -> fILE_ATTRIBUTE_NORMAL .|. fILE_FLAG_OVERLAPPED
+
+-- | The Win32 file-namespace spelling of a path (@\\\\?\\@), which
+-- CreateFileW takes past MAX_PATH, as @base@ spells every path it opens.
+-- The namespace form is taken literally, so GetFullPathNameW resolves
+-- separators, @.@ and @..@ first, as that spelling does in @base@.
+fileNamespacePath :: FilePath -> IO FilePath
+fileNamespacePath path
+  | any (`isPrefixOf` path) namespacePrefixes = pure path
+  | otherwise = toNamespace <$> getFullPathName path
+  where
+    namespacePrefixes = [fileNamespace, "\\\\.\\", "\\??\\"]
+    toNamespace full = case full of
+      '\\' : '\\' : share -> fileNamespace <> "UNC\\" <> share
+      _ -> fileNamespace <> full
+    fileNamespace = "\\\\?\\"
 #else
 openWalkedFile path = do
   pathBytes <- osPathBytes path

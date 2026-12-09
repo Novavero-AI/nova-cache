@@ -29,6 +29,7 @@ import Data.Time.Clock (NominalDiffTime, UTCTime (..), addUTCTime, diffUTCTime, 
 import Data.Traversable (for)
 import Data.Word (Word64, Word8)
 import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
+import GHC.IO.Exception (IOException (ioe_description))
 import qualified Network.HTTP.Types as HTTP
 import Network.Wai (RequestBodyLength (..), defaultRequest, pathInfo, queryString, requestBodyLength, requestHeaders, requestMethod)
 import qualified Network.Wai.Test as WT
@@ -57,6 +58,11 @@ import Foreign.C.Types (CInt (..))
 import System.Directory (getSymbolicLinkTarget)
 import System.Posix.Internals (withFilePath)
 import System.Posix.Types (CMode (..))
+#endif
+#if defined(mingw32_HOST_OS)
+import Control.Exception (bracket)
+import qualified System.Win32.File as Win32
+import qualified System.Win32.Types as Win32
 #endif
 #if !defined(mingw32_HOST_OS)
 import qualified Network.Socket as Socket
@@ -1404,6 +1410,22 @@ testWalkFailures =
           createDirectoryIfMissing True parent
           BS.writeFile (parent </> "f") "x"
           expectTooDeep (parent </> "f") root,
+      test "a walk reads a file whose path is longer than MAX_PATH" $
+        withWalkTree $ \root -> do
+          let parent = foldl (</>) root (replicate longPathDepth longPathName)
+          createDirectoryIfMissing True parent
+          BS.writeFile (parent </> "f") "x"
+          expectArchive (foldr (\_ inner -> NAR.NarDirectory [(TE.encodeUtf8 (T.pack longPathName), inner)]) (NAR.NarDirectory [("f", leafFile)]) [1 .. longPathDepth]) root,
+      test "a file held open unshared fails the walk as a file read, for Windows' reason" $
+        withWalkTree $ \root -> do
+          let held = root </> "held"
+          BS.writeFile held "x"
+          withUnsharedOpen held $ \reason ->
+            expectWalkRefusal
+              "NarWalkError"
+              (\failure -> (NAR.nweAccess failure, ioe_description (NAR.nweCause failure)))
+              (NAR.WalkReadFile, reason)
+              root,
       test "a walk failure renders as its IOException, the access as location" $
         let cause = mkIOError permissionErrorType "openBinaryFile" Nothing (Just "/d/tree/sub/locked")
          in assertEqual
@@ -1586,6 +1608,34 @@ withUnixSocket path check = do
   bound <- Socket.socket Socket.AF_UNIX Socket.Stream Socket.defaultProtocol
   Socket.bind bound (Socket.SockAddrUnix path) `finally` Socket.close bound
   check
+#endif
+
+-- | Directories of 'longPathName' that put a file below them past
+-- Windows' MAX_PATH of 260 characters, wherever the tree is.
+longPathDepth :: Int
+longPathDepth = 6
+
+-- | A directory name of 50 characters.
+longPathName :: String
+longPathName = replicate 50 'd'
+
+-- | Hold a file open with no sharing and run a check, given Windows' own
+-- words for refusing any other open of it, which the Win32 package puts
+-- in a refusal's description.  POSIX has no share modes, so the check is
+-- skipped there.
+withUnsharedOpen :: FilePath -> (String -> IO Bool) -> IO Bool
+#if defined(mingw32_HOST_OS)
+withUnsharedOpen path check =
+  bracket (Win32.createFile path Win32.gENERIC_READ noSharing Nothing Win32.oPEN_EXISTING Win32.fILE_ATTRIBUTE_NORMAL Nothing) Win32.closeHandle $ \_ -> do
+    refused <- try (Win32.failWith "CreateFile" errorSharingViolation)
+    check (either ioe_description (const "") (refused :: Either IOException ()))
+  where
+    noSharing = 0
+    -- ERROR_SHARING_VIOLATION: another handle's sharing forbids the
+    -- access asked for.
+    errorSharingViolation = 32
+#else
+withUnsharedOpen _ _ = pure True
 #endif
 
 -- | Cut a file to nothing and run a check.  A stream holding the file
