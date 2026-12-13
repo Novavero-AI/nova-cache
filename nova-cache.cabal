@@ -30,6 +30,7 @@ extra-doc-files:
     README.md
 extra-source-files:
     cbits/nova_bzip2.h
+    cbits/nova_nar.h
 
 flag server
   description: Build the cache server executable (pulls in warp and wai-extra)
@@ -68,11 +69,16 @@ library
     , vector              >= 0.12 && < 0.14
     , wai                 >= 3.2 && < 3.3
 
-  -- The POSIX default executable answer reads the file mode directly
-  -- (S_IXUSR, as upstream's dump does); Windows has no mode bit and
-  -- no unix package.
+  -- The POSIX walk reads a tree beneath its directories' descriptors,
+  -- through the unix package's openat and fdopendir, and through the
+  -- cbits shim for fstatat, which that package does not bind; the
+  -- default executable answer is the S_IXUSR bit of the mode that
+  -- fstatat reads, as upstream's dump reads it.  Windows has no mode
+  -- bit and no unix package.
   if !os(windows)
     build-depends: unix  >= 2.8 && < 2.9
+    c-sources:     cbits/nova_nar.c
+    include-dirs:  cbits
 
   -- On Windows the walk opens a file through CreateFileW, so a refused
   -- open keeps Windows' reason; createFile_NoRetry is from 2.13.4.

@@ -117,19 +117,20 @@ jobs:
         run: git ls-files '*.hs' | xargs ormolu --mode check
 
   # ---------------------------------------------------------------------------
-  # cbits/nova_bzip2.c is the only hand-written C in the tree, and the build
-  # compiles it with whatever warnings GHC's bootstrap toolchain defaults to
-  # - quiet enough that GNU extensions and implicit conversions never
-  # surface.  This job holds it to strict C99 instead.  Syntax-only, so
-  # nothing links or runs; declarations come from bzip2-clib's own bundled
-  # bzlib.h, fetched from Hackage rather than apt's libbz2-dev, so the lint
-  # reads the same header the build compiles against instead of a lookalike.
+  # The shims in cbits/ are the only hand-written C in the tree, and the
+  # build compiles them with whatever warnings GHC's bootstrap toolchain
+  # defaults to - quiet enough that GNU extensions and implicit conversions
+  # never surface.  This job holds them to strict C99 instead.  Syntax-only,
+  # so nothing links or runs; libbz2's declarations come from bzip2-clib's
+  # own bundled bzlib.h, fetched from Hackage rather than apt's libbz2-dev,
+  # so the lint reads the same header the build compiles against instead of
+  # a lookalike.
   #
   # -Wconversion -Wsign-conversion earn their place beyond the usual set:
-  # the shim's entire job is marshalling, and bz_stream's avail_in/avail_out
-  # are 32-bit unsigned while the Haskell side hands down Int.  Implicit
-  # narrowing there is the one defect class this file can plausibly carry,
-  # and -Wall -Wextra -pedantic does not diagnose it.
+  # the bzip2 shim's entire job is marshalling, and bz_stream's
+  # avail_in/avail_out are 32-bit unsigned while the Haskell side hands down
+  # Int.  Implicit narrowing there is the one defect class that file can
+  # plausibly carry, and -Wall -Wextra -pedantic does not diagnose it.
   # ---------------------------------------------------------------------------
 
   c99-lint:
@@ -268,14 +269,16 @@ jobs:
           cabal build all -f server --enable-tests
 
   # ---------------------------------------------------------------------------
-  # Exercise the cbits shim under ASan/UBSan (Linux-only).  The C99 job only
+  # Exercise the bzip2 shim under ASan/UBSan (Linux-only).  The C99 job only
   # compiles it; this one RUNS it, so a stray pointer or an overflow in the
   # hand-written C fails CI instead of corrupting a decompressed NAR in
-  # production.  The bzip2 suite is the whole target: lib:bzip2 is the only
-  # component with c-sources, and the C behind xz and zstd belongs to
-  # dependencies this job deliberately leaves uninstrumented.  Linux is the
-  # host because GHC's mingw toolchain ships no sanitizer runtime and the
-  # shim is platform-independent, so one instrumented host is real coverage.
+  # production.  The bzip2 suite is the whole target: lib:bzip2 holds the
+  # only hand-written C that handles buffers, the NAR walk's shim
+  # (cbits/nova_nar.c) is one fstatat call into a struct of its own, and the
+  # C behind xz and zstd belongs to dependencies this job deliberately
+  # leaves uninstrumented.  Linux is the host because GHC's mingw toolchain
+  # ships no sanitizer runtime and the shim is platform-independent, so one
+  # instrumented host is real coverage.
   # ---------------------------------------------------------------------------
 
   sanitizers:
