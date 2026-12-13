@@ -5,7 +5,7 @@ module Main (main) where
 
 import Control.Concurrent (MVar, ThreadId, forkFinally, killThread, myThreadId, newEmptyMVar, putMVar, takeMVar, yield)
 import Control.Exception (AsyncException (ThreadKilled, UserInterrupt), Exception, IOException, SomeException, bracket_, displayException, finally, fromException, throwTo, try)
-import Control.Monad (guard, replicateM, void, zipWithM)
+import Control.Monad (guard, replicateM, void, when, zipWithM)
 import qualified Crypto.PubKey.Ed25519 as Ed25519
 import Data.Bits (shiftR, (.&.))
 import Data.ByteArray (convert)
@@ -17,7 +17,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Either (isLeft, isRight)
 import Data.Foldable (toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isPrefixOf, isSuffixOf, sort)
+import Data.List (isPrefixOf, isSuffixOf, sort, (\\))
 import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -48,7 +48,7 @@ import System.Directory (Permissions, createDirectory, createDirectoryIfMissing,
 import System.Exit (exitFailure, exitSuccess)
 import System.FilePath ((</>))
 import System.IO (hFlush, stdout)
-import System.IO.Error (ioeGetErrorString, isPermissionError, isUserError, mkIOError, permissionErrorType)
+import System.IO.Error (ioeGetErrorString, ioeGetFileName, isPermissionError, isUserError, mkIOError, permissionErrorType)
 import qualified System.Info
 import Test.QuickCheck (Args (chatty), Gen, Result (Failure, GaveUp, NoExpectedFailure, Success, output), Testable, arbitrary, choose, counterexample, elements, forAll, frequency, ioProperty, listOf, listOf1, oneof, property, quickCheckWithResult, stdArgs, sublistOf, suchThat, suchThatMap, vectorOf, (.&&.), (===))
 #if defined(darwin_HOST_OS)
@@ -547,7 +547,7 @@ testNAR =
         let opts =
               NAR.defaultSerialiseOptions
                 { NAR.soCaseHack = NAR.CaseHackDisabled,
-                  NAR.soExecBit = \_ -> pure True
+                  NAR.soExecBit = NAR.ExecBitFromPath (\_ -> pure True)
                 }
         entry <- NAR.serialiseFromPathOpts opts dir
         removeDirectoryRecursive dir
@@ -590,7 +590,7 @@ testNAR =
         let recordingOpts ref =
               NAR.defaultSerialiseOptions
                 { NAR.soCaseHack = NAR.CaseHackEnabled,
-                  NAR.soExecBit = \path ->
+                  NAR.soExecBit = NAR.ExecBitFromPath $ \path ->
                     atomicModifyIORef' ref (\paths -> (path : paths, ())) >> pure False
                 }
             baseName = reverse . takeWhile (\c -> c /= '/' && c /= '\\') . reverse
@@ -1202,7 +1202,7 @@ testStream =
         let opts =
               NAR.defaultSerialiseOptions
                 { NAR.soCaseHack = NAR.CaseHackDisabled,
-                  NAR.soExecBit = \path -> pure ("tool" `isSuffixOf` path)
+                  NAR.soExecBit = NAR.ExecBitFromPath (\path -> pure ("tool" `isSuffixOf` path))
                 }
         entry <- NAR.serialiseFromPathOpts opts dir
         streamed <- NAR.withNarSourceOpts opts dir drainSource
@@ -1370,6 +1370,92 @@ testWalkFailures =
           withSymlinkAtResolve file (root ++ "/target") $ \resolver -> do
             outcome <- try (void (NAR.withNarSourceOpts walkOptions {NAR.soExecBit = resolver} root drainSource))
             assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) (refusedAccess outcome),
+      -- On POSIX the walks read a tree beneath its directories'
+      -- descriptors, as upstream's dump does at 2.36.0, so a directory
+      -- replaced by a symlink after the walk listed it is not followed to
+      -- the symlink's target.  The eager walk holds the directory open
+      -- across the swap and goes on reading the one it listed, as
+      -- upstream's dump does: the file is there if the directory was moved
+      -- aside, and gone if it was removed.  The resolver is the one place
+      -- the eager walk runs a test's code mid-walk, so the swap is made as
+      -- the walk asks it about the file.
+      test "the eager walk reads a file in the directory it listed, not through a symlink that replaced the directory" $
+        withDirectorySwap MovedAside SymlinkInPlace $ \tree file swap -> do
+          walked <- NAR.serialiseFromPathOpts walkOptions {NAR.soExecBit = swapAtResolve file swap} tree
+          assertEqual "the listed file" (NAR.NarDirectory [("sub", NAR.NarDirectory [("file", NAR.NarRegular False "listed")])]) walked,
+      test "the eager walk refuses a file whose directory a symlink replaced after it listed it" $
+        withDirectorySwap Removed SymlinkInPlace $ \tree file swap -> do
+          outcome <- try (void (NAR.serialiseFromPathOpts walkOptions {NAR.soExecBit = swapAtResolve file swap} tree))
+          assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) (refusedAccess outcome),
+      -- The streaming walk keeps only the root's descriptor once it has
+      -- planned the tree, and a pull reaches a file from it, opening each
+      -- directory on the way without following a symlink and refusing one
+      -- that is not the directory the plan listed, so it refuses the file
+      -- wherever the directory it planned went and whatever stands in its
+      -- place, where upstream's dump archives a directory moved aside.
+      -- The continuation makes the swap, after the plan and before the
+      -- first pull.
+      test "the streaming walk refuses a file whose directory a symlink replaced after it planned it, moved aside" $
+        withDirectorySwap MovedAside SymlinkInPlace $ \tree file swap -> do
+          outcome <- try (void (NAR.withNarSourceOpts walkOptions tree (\pull -> swap >> drainSource pull)))
+          assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) (refusedAccess outcome),
+      test "the streaming walk refuses a file whose directory a symlink replaced after it planned it, removed" $
+        withDirectorySwap Removed SymlinkInPlace $ \tree file swap -> do
+          outcome <- try (void (NAR.withNarSourceOpts walkOptions tree (\pull -> swap >> drainSource pull)))
+          assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) (refusedAccess outcome),
+      test "the streaming walk refuses a file whose directory another directory replaced after it planned it" $
+        withDirectorySwap MovedAside DirectoryInPlace $ \tree file swap -> do
+          outcome <- try (void (NAR.withNarSourceOpts walkOptions tree (\pull -> swap >> drainSource pull)))
+          assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) (refusedAccess outcome),
+      test "the streaming walk refuses a file whose directory was moved aside after it planned it, with nothing in its place" $
+        withDirectorySwap MovedAside NothingInPlace $ \tree file swap -> do
+          outcome <- try (void (NAR.withNarSourceOpts walkOptions tree (\pull -> swap >> drainSource pull)))
+          assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) (refusedAccess outcome),
+      -- A walk holds a descriptor for each directory between the root and
+      -- the entry it is reading, and the streaming walk a file's besides.
+      -- Each walk here ends with some of them open: at its end, at a
+      -- resolver's failure three directories down, and at a continuation
+      -- that returns with a file half read.  The first round opens whatever
+      -- the runtime opens once, so the descriptors are listed around a
+      -- second.
+      test "a walk leaves no descriptor open, however it ends" $
+        withWalkTree $ \root -> do
+          let parent = foldl (</>) root ["a", "b", "c"]
+              failing = walkOptions {NAR.soExecBit = NAR.ExecBitFromPath (const (ioError (userError "resolver")))}
+              walks =
+                [ void (NAR.serialiseFromPathOpts walkOptions root),
+                  void (NAR.withNarSourceOpts walkOptions root drainSource),
+                  void (NAR.withNarSourceOpts walkOptions root (replicateM 3)),
+                  void (NAR.serialiseFromPathOpts failing root),
+                  void (NAR.withNarSourceOpts failing root drainSource)
+                ]
+              runWalks = traverse_ (\walk -> void (try walk :: IO (Either IOException ()))) walks
+          createDirectoryIfMissing True parent
+          BS.writeFile (parent </> "file") (BS.replicate 300000 0x41)
+          runWalks
+          before <- openDescriptors
+          runWalks
+          after <- openDescriptors
+          assertEqual "descriptors open after the walks that were not before them" [] (after \\ before),
+      -- A pull closes a directory it opened again and refused as it
+      -- refuses it, so the walk goes on holding only the directories it
+      -- has checked, and nothing is left open once the continuation
+      -- exits.
+      test "a pull that refuses a directory it opened again leaves it closed" $
+        withDirectorySwap MovedAside DirectoryInPlace $ \tree file swap -> do
+          beforeWalk <- openDescriptors
+          (refusal, leftOpen) <-
+            NAR.withNarSourceOpts walkOptions tree $ \pull -> do
+              swap
+              beforePulls <- openDescriptors
+              outcome <- try (void (drainSource pull))
+              afterPulls <- openDescriptors
+              pure (refusedAccess outcome, afterPulls \\ beforePulls)
+          afterWalk <- openDescriptors
+          refusedOk <- assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) refusal
+          heldOk <- assertEqual "descriptors the refusing pull left open" [] leftOpen
+          leakOk <- assertEqual "descriptors open after the walk that were not before it" [] (afterWalk \\ beforeWalk)
+          pure (refusedOk && heldOk && leakOk),
       test "a Unix socket in a tree is refused as an unsupported type" $
         withWalkTree $ \root -> do
           let socketPath = root ++ "/sub/socket"
@@ -1391,7 +1477,7 @@ testWalkFailures =
         withWalkTree $ \root -> do
           BS.writeFile (root ++ "/file") "x"
           let interrupt = myThreadId >>= (`throwTo` UserInterrupt) >> pure False
-          outcomes <- walkOutcomes walkOptions {NAR.soExecBit = const interrupt} root
+          outcomes <- walkOutcomes walkOptions {NAR.soExecBit = NAR.ExecBitFromPath (const interrupt)} root
           and
             <$> traverse
               (\(entryPoint, outcome) -> assertEqual (entryPoint ++ " raised") (Just UserInterrupt) (either fromException (const Nothing) outcome))
@@ -1416,6 +1502,20 @@ testWalkFailures =
           createDirectoryIfMissing True parent
           BS.writeFile (parent </> "f") "x"
           expectArchive (foldr (\_ inner -> NAR.NarDirectory [(TE.encodeUtf8 (T.pack longPathName), inner)]) (NAR.NarDirectory [("f", leafFile)]) [1 .. longPathDepth]) root,
+      -- On POSIX the walks reach every entry below the root beneath its
+      -- directory's descriptor, and the stock resolver takes a file's
+      -- executable bit from the status that classified it, so no read is
+      -- by a path: a tree whose paths pass PATH_MAX archives with each
+      -- file's own bit, as upstream's dump archives it at 2.36.0.
+      test "a walk archives the executable bits of files whose paths are longer than PATH_MAX" $
+        withPastPathMax $ \root ->
+          expectArchive
+            ( foldr
+                (\_ inner -> NAR.NarDirectory [(BS.replicate pastPathMaxName 0x64, inner)])
+                (NAR.NarDirectory [("doc", NAR.NarRegular False "txt"), ("exe", NAR.NarRegular True "bin")])
+                [1 .. pastPathMaxDepth]
+            )
+            root,
       test "a file held open unshared fails the walk as a file read, for Windows' reason" $
         withWalkTree $ \root -> do
           let held = root </> "held"
@@ -1453,13 +1553,14 @@ walkOutcomes opts root = do
 
 -- | Assert that both entry points fail to walk a tree with a
 -- 'NAR.NarWalkError' naming the access and the entry, over the
--- permission error the test caused.
+-- permission error the test caused, which names the entry by its path
+-- too.
 expectWalkFailure :: NAR.WalkAccess -> FilePath -> FilePath -> IO Bool
 expectWalkFailure access path =
   expectWalkRefusal
     "NarWalkError"
-    (\failure -> (NAR.nweAccess failure, NAR.nwePath failure, isPermissionError (NAR.nweCause failure)))
-    (access, path, True)
+    (\failure -> (NAR.nweAccess failure, NAR.nwePath failure, isPermissionError (NAR.nweCause failure), ioeGetFileName (NAR.nweCause failure)))
+    (access, path, True, Just path)
 
 -- | Assert that both entry points refuse a tree with upstream's
 -- unsupported-type error, naming the entry.
@@ -1562,7 +1663,7 @@ withFifoAtResolve :: FilePath -> (NAR.ExecBitResolver -> IO Bool) -> IO Bool
 #if defined(mingw32_HOST_OS)
 withFifoAtResolve _ _ = pure True
 #else
-withFifoAtResolve file check = check resolve
+withFifoAtResolve file check = check (NAR.ExecBitFromPath resolve)
   where
     resolve path
       | path == file = do
@@ -1580,7 +1681,7 @@ withSymlinkAtResolve :: FilePath -> FilePath -> (NAR.ExecBitResolver -> IO Bool)
 #if defined(mingw32_HOST_OS)
 withSymlinkAtResolve _ _ _ = pure True
 #else
-withSymlinkAtResolve file target check = check resolve
+withSymlinkAtResolve file target check = check (NAR.ExecBitFromPath resolve)
   where
     resolve path
       | path == file = do
@@ -1588,6 +1689,61 @@ withSymlinkAtResolve file target check = check resolve
           createFileLink target file
           pure False
       | otherwise = pure False
+#endif
+
+-- | Where a test puts a directory it takes out of the way.
+data Displaced = MovedAside | Removed
+
+-- | What a test puts in the place of a directory it took out of the way:
+-- a symlink to another directory holding a file of the same name, that
+-- other directory itself, or nothing.
+data InPlace = SymlinkInPlace | DirectoryInPlace | NothingInPlace
+
+-- | Run a check on a tree, the file its one directory holds, and the
+-- swap: the directory taken out of the way and something put in its
+-- place.  Windows reaches a file by its path, so the check is skipped
+-- there.
+withDirectorySwap :: Displaced -> InPlace -> (FilePath -> FilePath -> IO () -> IO Bool) -> IO Bool
+#if defined(mingw32_HOST_OS)
+withDirectorySwap _ _ _ = pure True
+#else
+withDirectorySwap displaced inPlace check =
+  withWalkTree $ \root -> do
+    let tree = root </> "tree"
+        sub = tree </> "sub"
+        file = sub </> "file"
+        decoy = root </> "decoy"
+        swap = do
+          case displaced of
+            MovedAside -> Posix.rename sub (root </> "aside")
+            Removed -> removeDirectoryRecursive sub
+          case inPlace of
+            SymlinkInPlace -> createDirectoryLink decoy sub
+            DirectoryInPlace -> Posix.rename decoy sub
+            NothingInPlace -> pure ()
+    createDirectoryIfMissing True sub
+    createDirectory decoy
+    BS.writeFile file "listed"
+    BS.writeFile (decoy </> "file") "decoy"
+    check tree file swap
+#endif
+
+-- | A resolver that makes a swap when the walk asks it about a file:
+-- after the walk listed the file's directory and classified the file,
+-- and before it opens the file.
+swapAtResolve :: FilePath -> IO () -> NAR.ExecBitResolver
+swapAtResolve file swap = NAR.ExecBitFromPath $ \path -> do
+  when (path == file) swap
+  pure False
+
+-- | The descriptors the process holds open, from the directory that
+-- lists them on Linux and macOS.  Windows has no such directory, and a
+-- walk holds no descriptor for a directory there, so none is listed.
+openDescriptors :: IO [FilePath]
+#if defined(mingw32_HOST_OS)
+openDescriptors = pure []
+#else
+openDescriptors = listDirectory "/dev/fd"
 #endif
 
 -- | The access and the entry a walk's failure names, when it is a
@@ -1618,6 +1774,40 @@ longPathDepth = 6
 -- | A directory name of 50 characters.
 longPathName :: String
 longPathName = replicate 50 'd'
+
+-- | Run a check on a tree whose files lie 'pastPathMaxDepth' directories
+-- of 'pastPathMaxName' bytes down, past PATH_MAX on Linux and macOS: @doc@,
+-- and @exe@ with its owner-execute bit set.  No call the test makes takes
+-- such a path: the directories are made with one-byte names, renamed
+-- deepest first, and renamed back before the tree is removed.  Windows
+-- reaches a file by its path, so the check is skipped there.
+withPastPathMax :: (FilePath -> IO Bool) -> IO Bool
+#if defined(mingw32_HOST_OS)
+withPastPathMax _ = pure True
+#else
+withPastPathMax check =
+  withWalkTree $ \root -> do
+    let parents = [foldl (</>) root (replicate depth "d") | depth <- [0 .. pastPathMaxDepth - 1]]
+        leaf = foldl (</>) root (replicate pastPathMaxDepth "d")
+        longName = replicate pastPathMaxName 'd'
+        lengthen parent = Posix.rename (parent </> "d") (parent </> longName)
+        shorten parent = Posix.rename (parent </> longName) (parent </> "d")
+    createDirectoryIfMissing True leaf
+    BS.writeFile (leaf </> "doc") "txt"
+    BS.writeFile (leaf </> "exe") "bin"
+    permissions <- getPermissions (leaf </> "exe")
+    setPermissions (leaf </> "exe") (setOwnerExecutable True permissions)
+    bracket_ (traverse_ lengthen (reverse parents)) (traverse_ shorten parents) (check root)
+#endif
+
+-- | Directories of 'pastPathMaxName' bytes that put a file below them
+-- past PATH_MAX: 4096 bytes on Linux, 1024 on macOS.
+pastPathMaxDepth :: Int
+pastPathMaxDepth = 17
+
+-- | The longest name a directory may have, in bytes.
+pastPathMaxName :: Int
+pastPathMaxName = 255
 
 -- | Hold a file open with no sharing and run a check, given Windows' own
 -- words for refusing any other open of it, which the Win32 package puts
