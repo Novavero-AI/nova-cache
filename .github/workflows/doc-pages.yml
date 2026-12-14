@@ -48,6 +48,6 @@ jobs:
       - name: Install nova-nix as a reader does
         run: curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
 
-      - uses: Novavero-AI/nova-nix/.github/actions/docs-page@be05a453944599c737d44d19b50a483e271d1034 # main, 2026-12-11
+      - uses: Novavero-AI/nova-nix/.github/actions/docs-page@a6d624323f5374e327f4b4868c22767c73aecf8e # main, 2026-12-11
         with:
           page: ${{ matrix.page }}
