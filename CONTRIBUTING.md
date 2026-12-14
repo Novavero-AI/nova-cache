@@ -1,38 +1,71 @@
 # Contributing to nova-cache
 
-nova-cache is a project of Novavero AI Inc. Thanks for your interest. Issues
-and pull requests are welcome.
+Bug reports, questions and pull requests are welcome. Use
+[GitHub issues](https://github.com/Novavero-AI/nova-cache/issues) for bugs and
+questions. Planned work is on the
+[Nova roadmap](https://github.com/orgs/Novavero-AI/projects/1).
 
-## Ground rules
+## Reporting a bug
 
-- Keep PRs focused; one change per PR.
-- Code must build warning-clean and pass the test suite. CI runs
-  `cabal build all -f server --enable-tests --ghc-options="-Werror"`, then
-  `cabal test -f server --enable-tests --ghc-options="-Werror"`.
-- Match the existing style: ormolu 0.9.0.0 and hlint 3.10, the versions CI
-  pins.
+Search the existing issues first. Include:
 
-## Changelog
+- the nova-cache version or commit, your operating system and your GHC
+  version
+- the smallest program, input or request that reproduces the problem
+- the full error, and what you expected
 
-User-visible changes get a bullet in a new file under `changelog.d/`, named
-after the change (`changelog.d/narinfo-unknown-fields.md`): a bold lead
-sentence, then the why (the upstream behavior matched, the hazard closed, the
-reason the obvious approach does not work) in full sentences. Match the
-entries already in `CHANGELOG.md`.
+If nova-cache reads or writes something differently from upstream Nix,
+include the upstream version you compared against and what it does.
 
-One file per entry rather than one shared section, because every branch
-appending to the same section collides there and nowhere else.
+## Reporting a security issue
 
-At release the fragments are assembled under the new version heading with
-`scripts/assemble-changelog.sh` and removed. The publish workflow refuses to
-upload unless the top section of `CHANGELOG.md` is that version, dated.
+Do not open a public issue for a vulnerability. Report it privately through
+[GitHub's vulnerability reporting](https://github.com/Novavero-AI/nova-cache/security/advisories/new).
 
-## Licensing of contributions
+## Submitting a pull request
 
-nova-cache is licensed under Apache-2.0. Per Section 5 of the license, any
-contribution intentionally submitted for inclusion in this project is licensed
-under Apache-2.0, without additional terms or conditions. You keep the
-copyright to your work. Submit only work you have the right to license.
+Set up as [Building from source](README.md#building-from-source) describes,
+then run the checks CI runs before you push:
 
-This is the standard inbound=outbound arrangement: you contribute under the
-same terms you received the project under, nothing more.
+```console
+$ cabal build all -f server --enable-tests --ghc-options="-Werror"
+$ cabal test -f server --enable-tests --ghc-options="-Werror"
+$ git ls-files '*.hs' | xargs ormolu --mode check
+$ hlint src test exe
+```
+
+CI uses ormolu 0.9.0.0 and hlint 3.10, and fails on hlint warnings but not
+on suggestions.
+
+- Keep each pull request to one change.
+- CI builds and tests on Linux, macOS and Windows.
+- C code in `cbits/` must compile with
+  `gcc -std=c99 -Wall -Wextra -pedantic -Wconversion -Wsign-conversion -Werror`.
+  CI also runs the bzip2 tests under ASan and UBSan.
+- Give a new dependency PVP bounds, lower and upper.
+- Keep files ASCII. CI checks `.hs`, `.c`, `.h`, `.cabal`, `.md`, `.nix` and
+  `.sh` files.
+- For a user-visible change, add a file to `changelog.d/` with one bullet: a
+  bold summary sentence, then the reason.
+- Pull requests are rebase-merged, so each commit lands on `main` as written.
+  Write commit subjects as `Area: summary`, with an area such as `NAR`,
+  `Server` or `CI`.
+
+## Documentation
+
+- Docs describe `main` as it is and link to the reference rather than
+  repeat it. They carry no history, issue numbers or line numbers.
+- CI runs the `console` blocks of the guides that
+  [doc-pages.yml](.github/workflows/doc-pages.yml) lists, so the output shown
+  under a command must match exactly.
+
+## AI-assisted contributions
+
+AI-assisted contributions are welcome. You are responsible for everything
+you submit, however it was produced.
+
+## License
+
+By contributing, you agree that your contributions are licensed under the
+[Apache License 2.0](LICENSE). If you add material copied from another
+project, list it in [NOTICE](NOTICE) with its source and license.

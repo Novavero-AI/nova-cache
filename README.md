@@ -141,6 +141,14 @@ cabal build all -f server --enable-tests --ghc-options="-Werror"
 cabal test -f server --enable-tests --ghc-options="-Werror"
 ```
 
+## Contributing
+
+See [CONTRIBUTING.md](https://github.com/Novavero-AI/nova-cache/blob/main/CONTRIBUTING.md).
+Planned work is on the [Nova roadmap](https://github.com/orgs/Novavero-AI/projects/1).
+Report security issues privately through
+[GitHub's vulnerability reporting](https://github.com/Novavero-AI/nova-cache/security/advisories/new),
+not in a public issue.
+
 ## License
 
 Apache-2.0. See
