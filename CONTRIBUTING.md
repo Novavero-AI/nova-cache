@@ -38,6 +38,9 @@ CI uses ormolu 0.9.0.0 and hlint 3.10, and fails on hlint warnings but not
 on suggestions.
 
 - Keep each pull request to one change.
+- Comments say what the code does and why. A reference to another
+  project's source, which goes stale as that project changes, belongs in
+  the commit message or pull request, not in a comment.
 - CI builds and tests on Linux, macOS and Windows.
 - C code in `cbits/` must compile with
   `gcc -std=c99 -Wall -Wextra -pedantic -Wconversion -Wsign-conversion -Werror`.
