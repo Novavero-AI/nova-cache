@@ -4,8 +4,8 @@ The requests that `nova-cache-server` answers. `cacheApp` in the
 `NovaCache.Server` module answers the same requests as a WAI `Application`, so
 another server can embed it. Paths are relative to the cache's base URL. The
 settings that change the answers, such as `CACHE_API_KEY`, `SIGNING_KEY_FILE`,
-`--root-page` and `--allow-open-writes`, are in
-[Configuration](../../README.md#configuration).
+`--root-page` and `--allow-open-writes`, are in the README's
+[Server](../../README.md#server) section.
 
 `GET /nix-cache-info`, `GET /<hash>.narinfo` and `GET /nar/<file>` are the
 requests a Nix client reads a binary cache with. `GET /narinfo-hashes`,
@@ -90,7 +90,7 @@ directory.
 
 `200` with `nova-cache: a Nix binary cache` and a line feed. With
 `--root-page FILE`, `200` with the file as `text/html; charset=utf-8`; the
-server reads the file once, when it starts.
+server reads the file once, when it starts, and does not start if it cannot.
 
 ### `GET /nix-cache-info`
 
@@ -137,10 +137,13 @@ The body is a narinfo of at most 4 MiB. The server stores it only if:
 - `URL` is `nar/<file>`, and `FileSize` and `FileHash` are present;
 - `nar/<file>` is stored, is `FileSize` bytes long and hashes to `FileHash`.
 
-When `SIGNING_KEY_FILE` is set, the server appends its signature after the
-narinfo's own `Sig` lines, and stores the narinfo as received otherwise. A
-narinfo for a hash the cache holds replaces that entry, and the NAR the old
-entry named stays until a reclaim.
+The server stores the narinfo it renders from the fields it parsed, not the
+bytes it received. A field it does not know is dropped, a key that repeats
+keeps its last value (every `Sig` line is kept), the fields come out in a fixed
+order, and a missing `Compression` is stored as `bzip2`. When
+`SIGNING_KEY_FILE` is set, the server appends its signature after the
+narinfo's own `Sig` lines. A narinfo for a hash the cache holds replaces that
+entry, and the NAR the old entry named stays until a reclaim.
 
 | Status | Meaning |
 | --- | --- |

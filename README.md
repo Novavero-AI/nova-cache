@@ -93,8 +93,7 @@ Without `CACHE_API_KEY` the server refuses to start. `--allow-open-writes` runs
 it with unauthenticated writes and removals, for local testing only.
 
 `GET /` answers a line of plain text. `--root-page FILE` serves `FILE` there
-as HTML instead, such as a page about the cache; the server reads it once at
-startup and refuses to start if it cannot.
+as HTML instead, such as a page about the cache.
 
 The protocol lives in the `NovaCache.Server` library module as a WAI
 `Application`, so the cache can be embedded in another server with its own
@@ -112,7 +111,7 @@ endpoint, its authentication and its responses.
 | `PORT` | Listen port (default: 5000; also `--port`) |
 | `HOST` | Bind host (default: all interfaces; also `--host`) |
 | `NIX_CACHE_DIR` | Store directory (default: `./nix-cache`; also `--store`) |
-| `CACHE_API_KEY` | Bearer token for the requests marked authenticated below. The server refuses to start without it unless `--allow-open-writes` is passed. |
+| `CACHE_API_KEY` | Bearer token for the requests [the HTTP API](https://github.com/Novavero-AI/nova-cache/blob/main/docs/reference/http-api.md) marks as needing the write key. The server refuses to start without it unless `--allow-open-writes` is passed. |
 | `SIGNING_KEY_FILE` | Ed25519 secret key file for server-side narinfo signing |
 | `LOG_REQUESTS` | Set to `0` to disable request logging |
 
@@ -122,9 +121,9 @@ A public instance runs at `cache.novavero.ai`. CI publishes to it from the
 main branch of [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs), the
 Windows package set nova-nix builds: the toolchain the set builds from
 [stage0-pe32](https://github.com/Novavero-AI/stage0-pe32)'s 1,623-byte seed,
-the closure of its `hello` recipe, and every source the set fetches. To use
-it from Nix, add it to `/etc/nix/nix.conf`. On a multi-user install, Nix
-ignores substituters set by users it does not trust.
+the closure of its `hello` recipe, its Rust toolchain, and every source the
+set fetches. To use it from Nix, add it to `/etc/nix/nix.conf`. On a
+multi-user install, Nix ignores substituters set by users it does not trust.
 
 ```
 extra-substituters = https://cache.novavero.ai

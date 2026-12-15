@@ -79,9 +79,10 @@ nova-nix pushes to the server with `nova-nix push --cache URL --key-file
 cache-api-key PATH`, and a machine substitutes from it once it lists the
 cache's URL and trusts the public key `key convert-secret-to-public` printed.
 [Use binary caches](https://github.com/Novavero-AI/nova-nix/blob/main/docs/guides/binary-caches.md)
-shows both. A push reads each narinfo back to check that the server signed it,
-so start the server with `SIGNING_KEY_FILE`. A NAR over 64 MiB goes up in
-parts, so a proxy that limits the size of a request body does not refuse it.
+shows both. A push reads back the first narinfo it pushed to check that the
+server signed it, so start the server with `SIGNING_KEY_FILE`. A NAR over
+64 MiB goes up in parts, so a proxy that limits the size of a request body does
+not refuse it.
 
 ## Remove entries and reclaim space
 
@@ -120,16 +121,15 @@ Remove them. The answer is a report of what was removed:
 curl --fail-with-body -sS -X POST -H "$auth" "$cache/reclaim"
 ```
 
-A reclaim takes only what is at least `min-age-hours` old: 336 hours (two
-weeks) unless the request sets another, as in `POST /reclaim?min-age-hours=24`.
-Set it longer than your longest push, since a NAR is unreferenced until its
-push sends the narinfo.
+A reclaim takes only what is at least `min-age-hours` old, 336 hours (two
+weeks) by default, and the request can set it, as in `POST /reclaim?min-age-hours=24`. Set it longer than your longest
+push, since a NAR is unreferenced until its push sends the narinfo.
 
-A reclaim that answers `409` removed nothing. Its body names each narinfo that
-cannot be read or does not name a file under `nar/`, or says that the store
-holds NARs and no narinfo. Replace or delete each narinfo named and run it
-again. If you remove every entry, a reclaim answers `409`; to remove the NARs
-then, stop the server and delete them.
+A reclaim that answers `409` removed nothing, and its body says why. Replace or
+delete each narinfo it names and run it again. If you remove every entry, a
+reclaim answers `409`; to remove the NARs then, stop the server and delete
+them. [Reclaim](../reference/http-api.md#reclaim) gives the default age and
+every cause of a `409`.
 
 A reclaim can run while pushes are in progress, and uploads wait while one
 runs. A narinfo that arrives for a NAR a reclaim removed is refused, and the
