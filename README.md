@@ -118,8 +118,8 @@ endpoint, its authentication and its responses.
 ### Public cache
 
 A public instance runs at `cache.novavero.ai`. CI publishes to it from the
-main branch of [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs), the
-Windows package set nova-nix builds: the toolchain the set builds from
+main branch of [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs), a
+package set for Windows that nova-nix builds: the toolchain the set builds from
 [stage0-pe32](https://github.com/Novavero-AI/stage0-pe32)'s 1,623-byte seed,
 the closure of its `hello` recipe, its Rust toolchain, and every source the
 set fetches. To use it from Nix, add it to `/etc/nix/nix.conf`. On a
