@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="icon" type="image/svg+xml" href="https://novavero.ai/favicon.svg" />
   <title>cache.novavero.ai - Nix binary cache</title>
-  <meta name="description" content="The Nix binary cache the Windows package set nova-pkgs is published to: what it serves and how to use it." />
+  <meta name="description" content="The Nix binary cache that nova-pkgs, a package set for Windows, is published to: what it serves and how to use it." />
   <link rel="canonical" href="https://cache.novavero.ai/" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -18,7 +18,7 @@
     <a href="https://novavero.ai/" class="back">&larr; Novavero</a>
     <h1>cache.novavero.ai</h1>
 
-    <p>A Nix binary cache. On every push to its main branch, CI publishes to it what the Windows package set <a href="https://github.com/Novavero-AI/nova-pkgs">nova-pkgs</a> builds with <a href="https://novavero.ai/docs/nova-nix/">nova-nix</a>: GNU Hello with everything its build needs, and the toolchain the set builds from a 1,623-byte seed, with the source archives they come from. A build that names the cache downloads what the cache holds instead of building it.</p>
+    <p>A Nix binary cache. On every push to its main branch, CI publishes to it what <a href="https://github.com/Novavero-AI/nova-pkgs">nova-pkgs</a>, a package set for Windows, builds with <a href="https://novavero.ai/docs/nova-nix/">nova-nix</a>: GNU Hello with everything its build needs, and the toolchain the set builds from a 1,623-byte seed, with the source archives they come from. A build that names the cache downloads what the cache holds instead of building it.</p>
 
     <h2>Use it</h2>
     <p>In <code>nix.conf</code>, or in <code>NIX_CONFIG</code>:</p>
@@ -33,6 +33,9 @@ extra-trusted-public-keys = cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2G
 
     <h2>Software</h2>
     <p>The server is <a href="https://novavero.ai/docs/nova-cache/">nova-cache</a>, the Nix binary cache protocol in Haskell. <a href="https://novavero.ai/blog/native-windows-builds-in-nova-nix">Native Windows builds in nova-nix</a> describes the builds it serves.</p>
+
+    <h2>Recipes</h2>
+    <p>The recipes, the stdenv and the build support that build what the cache serves are in the <a href="https://github.com/Novavero-AI/nova-pkgs">nova-pkgs repository</a>.</p>
   </div>
 </body>
 </html>
