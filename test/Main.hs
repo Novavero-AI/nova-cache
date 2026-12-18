@@ -99,16 +99,16 @@ assertEqual label expected actual
       pure False
 
 -- | Assert a Right value matches.
-assertRight :: (Eq a, Show a) => String -> a -> Either String a -> IO Bool
+assertRight :: (Eq a, Show a, Show e) => String -> a -> Either e a -> IO Bool
 assertRight label expected (Right actual) = assertEqual label expected actual
 assertRight label _ (Left err) = do
   putStrLn ""
   putStrLn ("    " ++ label)
-  putStrLn ("    expected Right, got Left: " ++ err)
+  putStrLn ("    expected Right, got Left: " ++ show err)
   pure False
 
 -- | Assert a Left (error case).
-assertLeft :: (Show a) => String -> Either String a -> IO Bool
+assertLeft :: (Show a) => String -> Either e a -> IO Bool
 assertLeft _ (Left _) = pure True
 assertLeft label (Right val) = do
   putStrLn ""
@@ -373,7 +373,7 @@ testNAR =
             serialised = NAR.serialise entry
          in case NAR.deserialise serialised of
               Left err -> do
-                putStrLn ("  deserialise failed: " ++ err)
+                putStrLn ("  deserialise failed: " ++ show err)
                 pure False
               Right (NAR.NarDirectory entries) ->
                 assertEqual "sorted" ["alpha", "zebra"] (map fst entries)
@@ -494,7 +494,7 @@ testNAR =
                 ]
          in case NAR.deserialise (NAR.serialise entry) of
               Left err -> do
-                putStrLn ("  deserialise failed: " ++ err)
+                putStrLn ("  deserialise failed: " ++ show err)
                 pure False
               Right (NAR.NarDirectory entries) ->
                 assertEqual "byte order" ["b", BS.pack [0xFF]] (map fst entries)
@@ -753,12 +753,12 @@ badPaddingNar =
 
 -- | Drive the streaming parser over the given chunks (all non-empty),
 -- then signal end of input, collecting events.
-runStream :: [ByteString] -> Either String [Stream.NarEvent]
+runStream :: [ByteString] -> Either Stream.NarParseError [Stream.NarEvent]
 runStream chunks = drivenEvents <$> driveChunks Stream.narStream chunks
 
 -- | What each NAR reader makes of one whole input: 'NAR.deserialise',
 -- 'Stream.narStream', and 'Stream.narPrefix' with nothing after it.
-readersOn :: ByteString -> [Either String ()]
+readersOn :: ByteString -> [Either Stream.NarParseError ()]
 readersOn bytes =
   [ void (NAR.deserialise bytes),
     void (runStream [bytes]),
@@ -766,7 +766,7 @@ readersOn bytes =
   ]
 
 -- | Assert that every NAR reader makes the same of an input.
-assertReaders :: String -> Either String () -> ByteString -> IO Bool
+assertReaders :: String -> Either Stream.NarParseError () -> ByteString -> IO Bool
 assertReaders label expected bytes =
   let outcomes = readersOn bytes
    in assertEqual label (expected <$ outcomes) outcomes
@@ -802,8 +802,8 @@ chainToNodeKeyword depth =
   wireTokens ("nix-archive-1" : concat (replicate depth ["(", "type", "directory", "entry", "(", "name", "d", "node"]))
 
 -- | How every reader refuses a node at depth 64 below entries named @d@.
-depthRefusal :: String
-depthRefusal = "NAR directory nesting exceeds the maximum depth of 64: \"d\""
+depthRefusal :: Stream.NarParseError
+depthRefusal = Stream.NarMalformed "NAR directory nesting exceeds the maximum depth of 64: \"d\""
 
 -- | A parse driven to its end over a list of chunks.
 data Driven r = Driven
@@ -821,7 +821,7 @@ data Driven r = Driven
 
 -- | Feed the given chunks (all non-empty) to a machine as it awaits
 -- them, signalling end of input only when it awaits after the last.
-driveChunks :: Stream.NarStep r -> [ByteString] -> Either String (Driven r)
+driveChunks :: Stream.NarStep r -> [ByteString] -> Either Stream.NarParseError (Driven r)
 driveChunks start chunks = go start chunks BS.empty False []
   where
     go step pending lastFed ended acc = case step of
@@ -1015,7 +1015,7 @@ testStream =
             bytes = NAR.serialise (NAR.NarRegular False payload)
          in case runStream (chunksOf 7 bytes) of
               Left err -> do
-                putStrLn ("  streaming parse failed: " ++ err)
+                putStrLn ("  streaming parse failed: " ++ show err)
                 pure False
               Right events ->
                 assertEqual
@@ -1060,8 +1060,8 @@ testStream =
                           .&&. drivenResult run <> BS.concat (drivenUnfed run) === trailing
                           .&&. counterexample "awaited the end of input" (not (drivenEnded run))
                           .&&. counterexample "finished with bytes not at the end of the last chunk" (drivenResult run `BS.isSuffixOf` drivenLastFed run)
-                      (Left err, _) -> counterexample ("narStream: " ++ err) False
-                      (_, Left err) -> counterexample ("narPrefix: " ++ err) False,
+                      (Left err, _) -> counterexample ("narStream: " ++ show err) False
+                      (_, Left err) -> counterexample ("narPrefix: " ++ show err) False,
       -- Every byte of a strict prefix of a valid archive matches that
       -- archive, so the parse can fail only for want of the rest.
       test "property: narPrefix fails an archive cut short as truncated, over any chunking" $
@@ -1071,7 +1071,8 @@ testStream =
              in forAll (choose (0, BS.length nar - 1)) $ \cut ->
                   forAll (genChunking (BS.take cut nar)) $ \chunks ->
                     case driveChunks Stream.narPrefix chunks of
-                      Left err -> counterexample err ("unexpected end of NAR" `isPrefixOf` err)
+                      Left (Stream.NarMalformed err) -> counterexample err ("unexpected end of NAR" `isPrefixOf` err)
+                      Left err -> counterexample (show err) False
                       Right _ -> counterexample "parsed a truncated archive" False,
       test "property: narStream parses an archive alone and refuses any bytes after it, over any chunking" $
         checkProperty $
@@ -1080,7 +1081,7 @@ testStream =
               let nar = NAR.serialise entry
                   expected
                     | BS.null trailing = coalesceChunks <$> runStream [nar]
-                    | otherwise = Left "trailing bytes after NAR root node"
+                    | otherwise = Left (Stream.NarMalformed "trailing bytes after NAR root node")
                in forAll (genChunking (nar <> trailing)) $ \chunks ->
                     (coalesceChunks <$> runStream chunks) === expected,
       -- Nothing follows each length prefix, so a reader that went on
@@ -1091,7 +1092,7 @@ testStream =
             ( \(what, before, limit) ->
                 assertReaders
                   what
-                  (Left (what ++ ": declared length " ++ show (limit + 1) ++ " exceeds the " ++ show limit ++ "-byte limit"))
+                  (Left (Stream.NarMalformed (what ++ ": declared length " ++ show (limit + 1) ++ " exceeds the " ++ show limit ++ "-byte limit")))
                   (wireTokens before <> word64LEBytes (limit + 1))
             )
             stringLimits,
@@ -1099,7 +1100,7 @@ testStream =
         let keyword = BS.replicate 32 0x61
          in assertReaders
               "32-byte keyword"
-              (Left ("expected \"type\", got " ++ show keyword))
+              (Left (Stream.NarMalformed ("expected \"type\", got " ++ show keyword)))
               (wireTokens ["nix-archive-1", "(", keyword]),
       test "a name, a target and an executable marker at their limits parse" $
         and
@@ -1114,28 +1115,27 @@ testStream =
           nameOk <-
             assertReaders
               "256-byte name"
-              (Left "entry name: declared length 256 exceeds the 255-byte limit")
+              (Left (Stream.NarMalformed "entry name: declared length 256 exceeds the 255-byte limit"))
               (NAR.serialise (NAR.NarDirectory [(BS.replicate 256 0x61, NAR.NarRegular False "x")]))
           targetOk <-
             assertReaders
               "4096-byte target"
-              (Left "symlink target: declared length 4096 exceeds the 4095-byte limit")
+              (Left (Stream.NarMalformed "symlink target: declared length 4096 exceeds the 4095-byte limit"))
               (NAR.serialise (NAR.NarSymlink (BS.replicate 4096 0x61)))
           pure (nameOk && targetOk),
       -- The target is refused once read, before the node's closing,
       -- so nothing need follow it.
-      test "an empty symlink target or one holding NUL is refused, a one-byte one read on" $
+      test "an empty symlink target or one holding NUL is refused as an invalid target, a one-byte one read on" $
         let upToTarget target = wireTokens ["nix-archive-1", "(", "type", "symlink", "target", target]
+            inTree target = NAR.serialise (NAR.NarDirectory [("link", NAR.NarSymlink target)])
          in do
-              emptyOk <- assertReaders "empty target" (Left "empty NAR symlink target") (upToTarget "")
-              nulOk <-
-                assertReaders
-                  "NUL in the target"
-                  (Left ("NAR symlink target holds NUL: " ++ show ("a\0b" :: ByteString)))
-                  (upToTarget "a\0b")
-              shortOk <- assertReaders "one-byte target" (Left "unexpected end of NAR: length of node closing") (upToTarget "a")
+              emptyOk <- assertReaders "empty target" (Left (Stream.NarInvalidSymlinkTarget "")) (upToTarget "")
+              nulOk <- assertReaders "NUL in the target" (Left (Stream.NarInvalidSymlinkTarget "a\0b")) (upToTarget "a\0b")
+              emptyInTreeOk <- assertReaders "empty target in a tree" (Left (Stream.NarInvalidSymlinkTarget "")) (inTree "")
+              nulInTreeOk <- assertReaders "NUL in a target in a tree" (Left (Stream.NarInvalidSymlinkTarget "a\0b")) (inTree "a\0b")
+              shortOk <- assertReaders "one-byte target" (Left (Stream.NarMalformed "unexpected end of NAR: length of node closing")) (upToTarget "a")
               wholeOk <- assertReaders "one-byte target archive" (Right ()) (NAR.serialise (NAR.NarSymlink "a"))
-              pure (emptyOk && nulOk && shortOk && wholeOk),
+              pure (emptyOk && nulOk && emptyInTreeOk && nulInTreeOk && shortOk && wholeOk),
       test "a node at depth 63 parses and one at depth 64 is refused" $
         and
           <$> sequence
@@ -1150,7 +1150,7 @@ testStream =
       test "a node too deep is refused from its entry's node keyword" $
         do
           refusedOk <- assertReaders "after the 64th node keyword" (Left depthRefusal) (chainToNodeKeyword 64)
-          readOnOk <- assertReaders "after the 63rd node keyword" (Left "unexpected end of NAR: length of node opening") (chainToNodeKeyword 63)
+          readOnOk <- assertReaders "after the 63rd node keyword" (Left (Stream.NarMalformed "unexpected end of NAR: length of node opening")) (chainToNodeKeyword 63)
           pure (refusedOk && readOnOk),
       -- A length near Int's ceiling would wrap the padded Int demand
       -- negative if it were narrowed, reading the string as empty at
@@ -1159,7 +1159,7 @@ testStream =
         let declared = fromIntegral (maxBound :: Int) :: Word64
          in assertReaders
               "near-maxBound target length"
-              (Left ("symlink target: declared length " ++ show declared ++ " exceeds the 4095-byte limit"))
+              (Left (Stream.NarMalformed ("symlink target: declared length " ++ show declared ++ " exceeds the 4095-byte limit")))
               ( wireTokens ["nix-archive-1", "(", "type", "symlink", "target"]
                   <> word64LEBytes declared
                   <> narWireStr 0 ")"
