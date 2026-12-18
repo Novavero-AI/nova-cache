@@ -26,6 +26,7 @@ module NovaCache.NAR
   ( NarEntry (..),
     serialise,
     deserialise,
+    NarParseError (..),
     isWindowsHazardName,
     narHash,
     serialiseFromPath,
@@ -57,6 +58,7 @@ import Data.Word (Word64)
 import qualified NovaCache.Hash as Hash
 import NovaCache.NAR.Stream
   ( NarEvent (..),
+    NarParseError (..),
     NarStep (..),
     isWindowsHazardName,
     narMaxDepth,
@@ -203,9 +205,10 @@ narStr bs =
 --
 -- Drives 'narStream' over the whole input, folding its events back
 -- into a tree, so it accepts exactly the archives that parser accepts,
--- limits included.  Contents events are slices of the input, so
+-- limits included, and refuses the rest with the 'NarParseError' that
+-- parser fails with.  Contents events are slices of the input, so
 -- single-chunk files rebuild by sharing, not copying.
-deserialise :: ByteString -> Either String NarEntry
+deserialise :: ByteString -> Either NarParseError NarEntry
 deserialise input = drive True narStream [] Nothing
   where
     drive !firstFeed step !stack !root = case step of
@@ -233,7 +236,7 @@ data BuildFrame
 -- | Apply one event to the frame stack.  The machine already validated
 -- the grammar, so the mismatch arms are unreachable through
 -- 'narStream'; they fail closed rather than building partially.
-applyEvent :: NarEvent -> [BuildFrame] -> Maybe NarEntry -> Either String ([BuildFrame], Maybe NarEntry)
+applyEvent :: NarEvent -> [BuildFrame] -> Maybe NarEntry -> Either NarParseError ([BuildFrame], Maybe NarEntry)
 applyEvent event stack root = case (event, stack) of
   (EventRegularBegin isExec _declaredSize, _) ->
     Right (FrameRegular isExec [] : stack, root)
@@ -261,8 +264,8 @@ applyEvent event stack root = case (event, stack) of
         Right (FrameEntry entryName (Just entry) : rest, root)
       _ -> Left malformedEventStream
 
-malformedEventStream :: String
-malformedEventStream = "malformed NAR event stream"
+malformedEventStream :: NarParseError
+malformedEventStream = NarMalformed "malformed NAR event stream"
 
 -- ---------------------------------------------------------------------------
 -- Hashing

@@ -32,6 +32,7 @@ module NovaCache.NAR.Stream
 
     -- * The machine
     NarStep (..),
+    NarParseError (..),
     narStream,
     narPrefix,
 
@@ -162,7 +163,8 @@ data NarEvent
 -- 'NarYield' as they complete.  'NarDone' ends a parse that succeeded:
 -- from 'narStream' it confirms the archive ended exactly at the root
 -- node's close, and from 'narPrefix' it carries the input after that
--- close.  Anything else that can go wrong is a 'NarFail'.
+-- close.  Anything else that can go wrong is a 'NarFail', with the
+-- 'NarParseError' that says why.
 data NarStep r
   = NarAwait !(ByteString -> NarStep r)
   | -- | The continuation is deliberately lazy: yielding is what hands
@@ -172,7 +174,21 @@ data NarStep r
     -- event.  Do not add a bang.
     NarYield !NarEvent (NarStep r)
   | NarDone !r
-  | NarFail !String
+  | NarFail !NarParseError
+
+-- | Why an archive is refused.  A refusal a caller must tell apart
+-- from the rest has a constructor of its own; every other refusal is
+-- 'NarMalformed', described in words.
+data NarParseError
+  = -- | The input breaks the grammar, ends before the archive does,
+    -- carries bytes after it ('narStream'), or holds a keyword, entry
+    -- name, length, padding or nesting the parser refuses.
+    NarMalformed !String
+  | -- | A symlink's target is empty or holds NUL, which upstream refuses
+    -- alike, as an invalid target.  The target is the bytes the
+    -- archive carries.
+    NarInvalidSymlinkTarget !ByteString
+  deriving (Eq, Show)
 
 -- | The parser for an archive that is the whole input, positioned at
 -- its start.  After the root node's close it awaits the end of input,
@@ -186,7 +202,7 @@ narStream = archive archiveEnd
     confirm chunk
       | BS.null chunk = NarDone ()
       | otherwise = NarFail trailingBytes
-    trailingBytes = "trailing bytes after NAR root node"
+    trailingBytes = NarMalformed "trailing bytes after NAR root node"
 
 -- | The parser for an archive that more input follows, positioned at
 -- its start.  It finishes at the root node's close, without awaiting
@@ -260,7 +276,7 @@ parseNode depth k =
       | kind == tokRegular = parseRegular k
       | kind == tokSymlink = parseSymlink k
       | kind == tokDirectory = parseDirectory depth k
-      | otherwise = failWith ("unknown NAR entry type: " ++ show kind)
+      | otherwise = malformed ("unknown NAR entry type: " ++ show kind)
 
 -- | Parse a regular file node: optional executable flag, then contents
 -- streamed through as chunk events.
@@ -273,7 +289,7 @@ parseRegular k = wireString narMaxTag "regular-node keyword" body
             expectTag "contents keyword" tokContents (contentsOf True)
       | tok == tokContents = contentsOf False
       | otherwise =
-          failWith ("expected 'executable' or 'contents' in regular, got: " ++ show tok)
+          malformed ("expected 'executable' or 'contents' in regular, got: " ++ show tok)
     contentsOf isExec = exactly lengthPrefixBytes "length of file contents" (withSize isExec)
     withSize isExec lenBytes leftover =
       let size = word64LE lenBytes
@@ -283,7 +299,7 @@ parseRegular k = wireString narMaxTag "regular-node keyword" body
     afterContents size =
       exactly (narPadOf size) "file contents padding" $ \padding ->
         if BS.any (/= 0) padding
-          then failWith nonzeroPadding
+          then malformed nonzeroPadding
           else expectTag "node closing" tokRParen $ \leftover ->
             NarYield EventRegularEnd (k leftover)
 
@@ -301,20 +317,20 @@ streamContents remaining k leftover
             (streamContents (remaining - fromIntegral sliceLen) k rest)
   where
     feed chunk
-      | BS.null chunk = NarFail "unexpected end of NAR: file contents"
+      | BS.null chunk = NarFail (NarMalformed "unexpected end of NAR: file contents")
       | otherwise = streamContents remaining k chunk
 
--- | Parse a symlink node.  The target is carried verbatim: upstream
--- imposes no text encoding on it, and refuses only an empty one or one
--- holding NUL, before the node's closing.
+-- | Parse a symlink node.  The target is carried verbatim, as upstream
+-- imposes no text encoding on it.  One that is empty or holds NUL is
+-- refused as 'NarInvalidSymlinkTarget' once read, before the node's
+-- closing, where upstream refuses it.
 parseSymlink :: Continue r -> Continue r
 parseSymlink k =
   expectTag "target keyword" tokTarget $
     wireString narMaxTarget "symlink target" checked
   where
     checked target
-      | BS.null target = failWith "empty NAR symlink target"
-      | BS.elem 0 target = failWith ("NAR symlink target holds NUL: " ++ show target)
+      | BS.null target || BS.elem 0 target = failWith (NarInvalidSymlinkTarget target)
       | otherwise =
           expectTag "node closing" tokRParen $ \leftover ->
             NarYield (EventSymlink target) (k leftover)
@@ -335,15 +351,15 @@ parseDirectory depth k leftover =
           expectTag "entry opening" tokLParen
             $ expectTag "name keyword" tokName
             $ wireString narMaxName "entry name" (named prev)
-      | otherwise = failWith ("expected 'entry' or ')' in directory, got: " ++ show tok)
+      | otherwise = malformed ("expected 'entry' or ')' in directory, got: " ++ show tok)
     named prev entryName = case checkEntryName prev entryName of
-      Left err -> failWith err
+      Left err -> malformed err
       Right () ->
         NarYield (EventEntryBegin entryName)
           . expectTag "node keyword" tokNode (descend entryName)
     descend entryName
       | childDepth >= narMaxDepth =
-          failWith
+          malformed
             ( "NAR directory nesting exceeds the maximum depth of "
                 ++ show narMaxDepth
                 ++ ": "
@@ -414,7 +430,7 @@ wireString limit what k = exactly lengthPrefixBytes ("length of " ++ what) withL
       let declared = word64LE lenBytes
        in if declared > limit
             then
-              failWith
+              malformed
                 ( what
                     ++ ": declared length "
                     ++ show declared
@@ -432,7 +448,7 @@ wireString limit what k = exactly lengthPrefixBytes ("length of " ++ what) withL
                         -- Nix's reader rejects nonzero padding; accepting it
                         -- would let archives that upstream tooling refuses
                         -- round-trip through this library.
-                        | BS.any (/= 0) padding -> failWith nonzeroPadding
+                        | BS.any (/= 0) padding -> malformed nonzeroPadding
                         | otherwise -> k payload
 
 -- | Read a wire string held to the limit and require an exact token.
@@ -441,7 +457,7 @@ expectWire limit what expected k = wireString limit what check
   where
     check got
       | got == expected = k
-      | otherwise = failWith ("expected " ++ show expected ++ ", got " ++ show got)
+      | otherwise = malformed ("expected " ++ show expected ++ ", got " ++ show got)
 
 -- | Read a keyword and require an exact one.
 expectTag :: String -> ByteString -> Continue r -> Continue r
@@ -459,12 +475,16 @@ exactly n what k leftover = go [leftover] (BS.length leftover)
             (taken, rest) -> k taken rest
       | otherwise = NarAwait $ \chunk ->
           if BS.null chunk
-            then NarFail ("unexpected end of NAR: " ++ what)
+            then NarFail (NarMalformed ("unexpected end of NAR: " ++ what))
             else go (chunk : heldRev) (heldLen + BS.length chunk)
 
 -- | Fail from any position that still owes the machine a continuation.
-failWith :: String -> Continue r
+failWith :: NarParseError -> Continue r
 failWith err _ = NarFail err
+
+-- | Fail with a 'NarMalformed' refusal, described in words.
+malformed :: String -> Continue r
+malformed = failWith . NarMalformed
 
 nonzeroPadding :: String
 nonzeroPadding = "nonzero padding bytes in NAR string"
