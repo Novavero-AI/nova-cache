@@ -13,13 +13,14 @@
 -- parses one that more input follows, as a NAR is followed by the rest
 -- of a stream it is sent in, and finishes with the bytes after it.
 --
--- Beyond the grammar, both refuse what upstream's parser refuses: a
--- keyword over 32 bytes, an entry name over 255, a symlink target over
--- 4095, a nonempty executable marker, an empty symlink target or one
--- holding NUL, and a node 'narMaxDepth' levels deep.  A string over its
--- limit is refused from its length prefix, before the bytes it declares
--- are read, so the largest structural string held is a 4095-byte
--- target.
+-- Both parsers refuse exactly what upstream's reader refuses.  A
+-- structural string has a ceiling on its length: 32 bytes for a keyword,
+-- 255 for an entry name and 4095 for a symlink target.  The ceiling is
+-- checked against the length prefix, ahead of the bytes the prefix
+-- announces, so a hostile prefix costs no memory and the largest string
+-- ever held is a 4095-byte target.  An executable marker that carries any
+-- bytes, a symlink target that is empty or contains NUL, and nesting past
+-- 'narMaxDepth' are refused as well.
 --
 -- The grammar lives here once: 'NovaCache.NAR.deserialise' is the
 -- whole-input instantiation of this machine, and the serialiser draws
@@ -98,11 +99,14 @@ tokEntry = "entry"
 tokName = "name"
 tokNode = "node"
 
--- | Alignment boundary for NAR wire strings.
+-- | The block size of the wire format: every string's payload is padded
+-- with zero bytes to a multiple of it.
 narAlignment :: Int
 narAlignment = 8
 
--- | Compute padding to reach the next 8-byte boundary.
+-- | The number of zero bytes that pad a payload of the given length out to
+-- a whole block: none when the length is already a multiple of the block
+-- size.
 narPad :: Int -> Int
 narPad len =
   let remainder = len .&. (narAlignment - 1)
@@ -208,18 +212,19 @@ narPrefix = archive NarDone
 narMaxDepth :: Int
 narMaxDepth = 64
 
--- | The longest keyword string read: every keyword is at most 10 bytes,
--- and the slack keeps a short wrong string readable in the error.
+-- | The most bytes a keyword string may have.  The longest keyword the
+-- grammar reads is 10 bytes; the larger ceiling lets a wrong string of up
+-- to 32 bytes be read whole, so that the error can quote it.
 narMaxTag :: Word64
 narMaxTag = 32
 
--- | The longest entry name, the format's own bound, independent of any
--- host's name limit.
+-- | The most bytes an entry name may have: a bound of the archive format
+-- itself, the same whatever name length the host's filesystem allows.
 narMaxName :: Word64
 narMaxName = 255
 
--- | The longest symlink target, the format's own bound, independent of
--- any host's path limit.
+-- | The most bytes a symlink target may have: a bound of the archive format
+-- itself, the same whatever path length the host allows.
 narMaxTarget :: Word64
 narMaxTarget = 4095
 
@@ -353,17 +358,18 @@ parseDirectory depth k leftover =
 -- Entry-name safety
 -- ---------------------------------------------------------------------------
 
--- | Reject a NAR directory entry name the grammar itself refuses, or
--- one out of order against its predecessor.  The rejections are
--- exactly upstream's: no empty name, no @.@ or @..@, no @/@ or NUL,
--- and strictly increasing (sorted, unique) byte order - which rejects
--- malformed archives, keeps @serialise . deserialise@ an identity,
--- and forecloses the POSIX path-traversal surface.  Names hazardous
--- only on Windows (device stems like @aux.c@, colons, backslashes,
--- trailing dots or spaces) are accepted here, as upstream's restore
--- accepts them on Unix and real caches serve them; rejecting them is
--- a materialization-boundary decision a store writer takes with
--- 'isWindowsHazardName' when the target filesystem needs it.
+-- | Check a directory entry's name, given the name of the entry before
+-- it.  A name that is empty, is @.@ or @..@, or holds a @/@ or a NUL
+-- byte is refused, since restoring it would write somewhere other than
+-- the entry the archive describes.  A name that does not sort strictly
+-- after the previous one in byte order is refused too, which leaves no
+-- duplicates, admits only the one canonical order and keeps
+-- @serialise . deserialise@ an identity.  A name that only Windows
+-- treats specially (device stems like @aux.c@, colons, backslashes,
+-- trailing dots or spaces) passes, as it does upstream and as real
+-- caches rely on; a store writer whose target filesystem needs it
+-- rejects those when it materializes the tree, with
+-- 'isWindowsHazardName'.
 checkEntryName :: Maybe ByteString -> ByteString -> Either String ()
 checkEntryName prev name
   | BS.null name = Left "empty NAR directory entry name"
