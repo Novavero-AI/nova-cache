@@ -575,6 +575,9 @@ jobs:
           # connection, so Caddy is holding requests before the server
           # restarts.  The reload is forced and closes the connections Caddy
           # holds idle, so Caddy is reloaded only when the file changed.
+          # Caddy's restart drop-in is installed, and systemd reloaded, only
+          # when it changed, so the reload never meets a unit systemd sees
+          # as changed on disk.
           # install writes the binary as a new file, so the server keeps
           # running the old one until the restart.  The last two commands
           # fail the deploy if the server does not answer, directly and
@@ -584,7 +587,7 @@ jobs:
             sudo systemd-sysusers /etc/sysusers.d/nova-cache.conf && \
             sudo chown root:root /etc/nix-cache/secret-key && \
             sudo chmod 600 /etc/nix-cache/secret-key && \
-            sudo install -D -m 0644 /tmp/caddy-restart.conf /etc/systemd/system/caddy.service.d/restart.conf && \
+            { cmp -s /tmp/caddy-restart.conf /etc/systemd/system/caddy.service.d/restart.conf || { sudo install -D -m 0644 /tmp/caddy-restart.conf /etc/systemd/system/caddy.service.d/restart.conf && sudo systemctl daemon-reload; }; } && \
             { cmp -s /tmp/Caddyfile /etc/caddy/Caddyfile || { sudo install -D -m 0644 /tmp/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy.service; }; } && \
             sudo install -m 0755 /tmp/nova-cache-server /usr/local/bin/nova-cache-server && \
             sudo install -m 0644 /tmp/nova-cache.service /etc/systemd/system/nova-cache.service && \
