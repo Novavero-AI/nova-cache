@@ -76,7 +76,8 @@ requestLogEnvVar = "LOG_REQUESTS"
 -- | Seconds a stop waits for the requests the server is serving before it
 -- exits with them unfinished.  @TimeoutStopSec@ in
 -- @deploy\/nova-cache.service@ is longer, so systemd does not end the
--- server first.
+-- server first, and @lb_try_duration@ in @deploy\/Caddyfile@ covers it and
+-- the start that follows.
 shutdownGraceSeconds :: Int
 shutdownGraceSeconds = 30
 
