@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main]
   workflow_call:
+  workflow_dispatch:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -349,25 +350,35 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Server (arm64): build the server on the hosted arm64 image, start it
-  # there under deploy/nova-cache.service, and on a push to main ship both
-  # to the public cache's host.  anv26 is an Ampere box on the same Ubuntu
-  # 24.04, so the runner's glibc matches and its systemd is the release the
-  # host runs, and the production host deliberately carries no compiler
-  # toolchain.  The smoke test runs on every pull request, so a unit the
-  # server cannot run under fails before it merges, and a deploy installs
-  # only what just ran.
+  # there under deploy/nova-cache.service, and on a push to main that changes
+  # what the server is built from or runs under ship both to the public
+  # cache's host.  anv26 is an Ampere box on the same Ubuntu 24.04, so the
+  # runner's glibc matches and its systemd is the release the host runs, and
+  # the production host deliberately carries no compiler toolchain.  The
+  # smoke test runs on every pull request, so a unit the server cannot run
+  # under fails before it merges, and a deploy installs only what just ran.
   # ---------------------------------------------------------------------------
 
   server:
     name: Server (arm64)
     needs: [build]
     runs-on: ubuntu-24.04-arm
+    # Reading the workflow's runs, below, takes actions: read; a job's
+    # permissions replace the workflow's, so contents: read is named again.
+    permissions:
+      contents: read
+      actions: read
     env:
       # The Caddy release the smoke test runs, and the one the deploy requires
       # of the host: a host that has moved on fails the deploy until this does.
       CADDY_VERSION: 2.11.7
     steps:
+      # The whole history, so the commits since the last successful run can
+      # be read below.  Nothing after the checkout uses git's credentials.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         id: setup
@@ -405,8 +416,106 @@ jobs:
       - name: Run the server under its unit
         run: deploy/smoke-test.sh /tmp/nova-cache-server
 
+      # A deploy restarts the public cache, so a run deploys only when the
+      # commits since the last successful run on main change what the server
+      # is built from or runs under: the files cabal sdist packages, the
+      # cabal.project files, deploy/, and this workflow.  The packaged files
+      # come from cabal when this step runs, so the set follows the cabal
+      # file.  A run whose range cannot be read deploys, and so does a run
+      # dispatched on main, which makes a deploy that no server change calls
+      # for, as after a rotated key or a rebuilt host.  A dispatch is not a
+      # push, so it is never the base of a later run.
+      - name: Does the server need a deploy?
+        id: server-changes
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deploy_because() {
+            echo "Deploying: $1"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          skip_because() {
+            echo "Not deploying: $1"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            deploy_because "the workflow was dispatched"
+          fi
+
+          # This workflow's path comes from the run, so renaming the file
+          # keeps it in the set.
+          workflow=${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}
+          workflow=${workflow%%@*}
+          [ -f "$workflow" ] || deploy_because "$workflow, the path of this workflow, is not a file"
+
+          # A successful run either deployed or found nothing to deploy, so
+          # what is still undeployed lies after its head.  The range runs from
+          # that head, not from the push's own before: a pending run that a
+          # newer push replaces, and a run that failed, leave commits no
+          # successful run has seen.  GitHub lists runs by creation, so an
+          # older run run again can find the head of a newer one: production
+          # already runs a build that contains the older commit, and
+          # deploying it would roll the server back.  A head that is neither
+          # behind nor ahead of this commit deploys.
+          base=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "${workflow##*/}" \
+            --branch main --event push --status success --limit 1 \
+            --json headSha --jq '.[0].headSha // empty') ||
+            deploy_because "the last successful run cannot be read"
+          [ -n "$base" ] || deploy_because "no run on main has succeeded"
+          if git merge-base --is-ancestor "$GITHUB_SHA" "$base"; then
+            skip_because "$base, the head of the last successful run, contains $GITHUB_SHA"
+          fi
+          git merge-base --is-ancestor "$base" "$GITHUB_SHA" ||
+            deploy_because "$base is not an ancestor of $GITHUB_SHA"
+
+          # The packaged files at both ends of the range: a file the range
+          # removes is in the first listing, a file it adds is in the second.
+          # Names are NUL-separated, so a name is matched as it is spelled.
+          declare -A server=()
+          listing=$RUNNER_TEMP/sdist-listing
+          add_packaged() {
+            local path found=
+            (cd "$1" && cabal sdist --list-only --null-sep) > "$listing" || return 1
+            while IFS= read -r -d '' path; do
+              path=${path#./}
+              server["$path"]=1
+              [[ $path =~ ^[^/]+\.cabal$ ]] && found=1
+            done < "$listing"
+            [ -n "$found" ]
+          }
+          git worktree add --detach "$RUNNER_TEMP/base" "$base" > /dev/null ||
+            deploy_because "the tree at $base cannot be checked out"
+          { add_packaged "$RUNNER_TEMP/base" && add_packaged "$GITHUB_WORKSPACE"; } ||
+            deploy_because "cabal sdist listed no cabal file"
+          server["$workflow"]=1
+
+          # Without rename detection, a file moved out of the set is listed
+          # at its old path as well.  The cabal.project files, cabal's own
+          # names, choose the dependency versions the server is built with.
+          changed=$RUNNER_TEMP/changed
+          git diff --no-renames --name-only -z "$base" "$GITHUB_SHA" > "$changed" ||
+            deploy_because "the changed files cannot be read"
+          matched=()
+          while IFS= read -r -d '' path; do
+            if [[ -n ${server["$path"]+x} || $path == deploy/* || $path == cabal.project || $path == cabal.project.* ]]; then
+              matched+=("$path")
+            fi
+          done < "$changed"
+
+          if [ "${#matched[@]}" -gt 0 ]; then
+            echo "Deploying: the commits since $base change"
+            printf '  %s\n' "${matched[@]}"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            skip_because "the commits since $base change nothing the server is built from or runs under"
+          fi
+
       - name: Deploy to OCI
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        if: github.ref == 'refs/heads/main' && steps.server-changes.outputs.deploy == 'true'
         env:
           OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
           CACHE_API_KEY: ${{ secrets.NOVA_CACHE_API_KEY }}
