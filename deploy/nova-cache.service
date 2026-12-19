@@ -14,6 +14,11 @@ ExecStart=/usr/local/bin/nova-cache-server --host 127.0.0.1 --port 5000 --store 
 Restart=always
 RestartSec=5
 
+# A stop lets the server finish the requests it is serving, for at most the
+# 30 seconds it allows itself (shutdownGraceSeconds in exe/Main.hs), and
+# this timeout leaves it time to exit after that before systemd ends it.
+TimeoutStopSec=45
+
 # /var/lib/nix-cache.  systemd creates it if it is absent and gives it, with
 # everything under it, to the service's user, whoever owned it before.
 StateDirectory=nix-cache

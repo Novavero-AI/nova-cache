@@ -70,7 +70,8 @@ Priority: 50
 To keep it running as a service, [`deploy/nova-cache.service`](../../deploy/nova-cache.service)
 is a systemd unit that runs the server as its own user, binds it to
 `127.0.0.1` for a reverse proxy on the same host, and hands it the signing key
-as a credential. The settings the server reads are in
+as a credential. Stopping the unit lets the server finish the requests it is
+serving, for up to 30 seconds. The settings the server reads are in
 [Configuration](../../README.md#configuration).
 
 ## Push to it and substitute from it
