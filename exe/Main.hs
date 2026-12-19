@@ -1,3 +1,5 @@
+{-# LANGUAGE CPP #-}
+
 module Main (main) where
 
 import Control.Applicative ((<|>))
@@ -19,6 +21,10 @@ import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitFailure)
 import System.IO (BufferMode (LineBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
 import Text.Read (readMaybe)
+#if !defined(mingw32_HOST_OS)
+import Control.Monad (void)
+import System.Posix.Signals (Handler (CatchOnce), installHandler, sigTERM)
+#endif
 
 -- ---------------------------------------------------------------------------
 -- Constants
@@ -66,6 +72,13 @@ signingKeyEnvVar = "SIGNING_KEY_FILE"
 -- | Environment variable to disable request logging.
 requestLogEnvVar :: String
 requestLogEnvVar = "LOG_REQUESTS"
+
+-- | Seconds a stop waits for the requests the server is serving before it
+-- exits with them unfinished.  @TimeoutStopSec@ in
+-- @deploy\/nova-cache.service@ is longer, so systemd does not end the
+-- server first.
+shutdownGraceSeconds :: Int
+shutdownGraceSeconds = 30
 
 -- | A subcommand this executable does not have: the server reclaims
 -- NARs itself, through @GET \/reclaim@ and @POST \/reclaim@.  Named so
@@ -163,8 +176,27 @@ serve args = do
   let settings =
         Warp.setHost (fromString bindHost)
           $ Warp.setPort port
+          $ Warp.setInstallShutdownHandler stopOnTerminate
+          $ Warp.setGracefulShutdownTimeout (Just shutdownGraceSeconds)
           $ Warp.setOnExceptionResponse onExceptionResponse Warp.defaultSettings
   Warp.runSettings settings (requestLogger (cacheApp cfg))
+
+-- ---------------------------------------------------------------------------
+-- Shutdown
+-- ---------------------------------------------------------------------------
+
+-- | Make SIGTERM, which is how systemd stops a service, call the action
+-- Warp hands over.  Warp then stops accepting connections, serves the
+-- requests in flight for at most 'shutdownGraceSeconds', and
+-- 'Warp.runSettings' returns.  Only the first SIGTERM is caught, so a
+-- second one ends the process at once.  Windows has no SIGTERM.
+stopOnTerminate :: IO () -> IO ()
+#if defined(mingw32_HOST_OS)
+stopOnTerminate _ = pure ()
+#else
+stopOnTerminate stopAccepting =
+  void (installHandler sigTERM (CatchOnce stopAccepting) Nothing)
+#endif
 
 -- ---------------------------------------------------------------------------
 -- Root response
