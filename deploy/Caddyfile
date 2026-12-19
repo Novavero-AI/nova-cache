@@ -1,0 +1,32 @@
+{
+	default_bind 127.0.0.1
+}
+
+# Nix Binary Cache (cache.novavero.ai)
+# HTTPS is handled by Cloudflare Tunnel.
+http://cache.novavero.ai {
+	reverse_proxy 127.0.0.1:5000 {
+		# A restart closes the server's port at once and opens it again once
+		# the requests in flight have finished, which takes at most the
+		# server's 30 second limit (shutdownGraceSeconds in exe/Main.hs).
+		# Caddy meets the refused connection as a dial error, which it retries
+		# for any method since nothing was sent: it holds the request and dials
+		# again every lb_try_interval until lb_try_duration has passed, and
+		# then answers 502.
+		#
+		# 45 seconds covers that limit and the start that follows.  The hold
+		# applies to every outage, not only a restart: while the server is
+		# down for another reason, such as a crash loop, each request waits
+		# the whole duration before it fails, so the duration is no longer
+		# than a restart needs.  Cloudflare gives an origin 100 seconds to
+		# begin a response before it answers the client 524, so it stays well
+		# under that.
+		lb_try_duration 45s
+		lb_try_interval 250ms
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+	}
+}

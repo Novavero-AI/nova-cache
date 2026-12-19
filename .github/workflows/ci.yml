@@ -16,8 +16,8 @@ permissions:
 
 # A newer push to a pull request supersedes the run in flight, so that one
 # is cancelled.  A run on main is never cancelled: it deploys the server,
-# and a cancel between the deploy's stop and start leaves the public cache
-# down with nothing to start it.
+# and a cancel part-way through leaves the host with some of the new files
+# installed and the service not yet restarted onto them.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -362,6 +362,10 @@ jobs:
     name: Server (arm64)
     needs: [build]
     runs-on: ubuntu-24.04-arm
+    env:
+      # The Caddy release the smoke test runs, and the one the deploy requires
+      # of the host: a host that has moved on fails the deploy until this does.
+      CADDY_VERSION: 2.11.7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -382,6 +386,21 @@ jobs:
         run: |
           cabal build --flag server --ghc-options="-Wall -Werror"
           cp "$(cabal list-bin --flag server nova-cache-server)" /tmp/nova-cache-server
+
+      # The smoke test starts deploy/Caddyfile under Caddy at the pinned
+      # version.  Pinned version and checksum, as the deploy pins
+      # cloudflared: the run must not take whatever a release serves on a
+      # given day.  The checksum is the one the release publishes for its
+      # linux arm64 archive.
+      - name: Install Caddy
+        env:
+          CADDY_SHA512: 3db36ba90c7a6e8dda40ee3dd71fa08844c76b5fb08f61b31e5e78d2ed38e71c51dc7baed875e50d1ca1279196e84302967237386ae87c91ae9f2aaceada682e
+        run: |
+          archive="caddy_${CADDY_VERSION}_linux_arm64.tar.gz"
+          curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/${archive}" -o "$RUNNER_TEMP/$archive"
+          echo "${CADDY_SHA512}  $RUNNER_TEMP/$archive" | sha512sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" caddy
+          sudo install -m 0755 "$RUNNER_TEMP/caddy" /usr/local/bin/caddy
 
       - name: Run the server under its unit
         run: deploy/smoke-test.sh /tmp/nova-cache-server
@@ -417,13 +436,22 @@ jobs:
             StrictHostKeyChecking accept-new
           SSHCFG
 
-          # The unit, the user it runs as, the root page and Caddy's restart
-          # policy are the files of deploy/, the first three as the smoke test
-          # above ran them.
+          # The unit, the user it runs as, the root page, Caddy's configuration
+          # and its restart policy are the files of deploy/, the first four as
+          # the smoke test above ran them.
           # The binary rides the same Access tunnel as everything else; the
-          # service keeps serving during the transfer and stops only for
-          # the install below.
-          scp deploy/nova-cache.service deploy/nova-cache.sysusers deploy/index.html deploy/caddy-restart.conf /tmp/nova-cache-server anv26:/tmp/
+          # service keeps serving during the transfer and is restarted only
+          # once everything is installed.
+          scp deploy/nova-cache.service deploy/nova-cache.sysusers deploy/index.html deploy/Caddyfile deploy/caddy-restart.conf /tmp/nova-cache-server anv26:/tmp/
+
+          # Before anything on the host changes, the host must run the Caddy
+          # the smoke test ran under, and that Caddy must accept the Caddyfile.
+          host_caddy=$(ssh anv26 "caddy version")
+          if [ "${host_caddy%% *}" != "v$CADDY_VERSION" ]; then
+            echo "The host runs Caddy $host_caddy, not v$CADDY_VERSION." >&2
+            exit 1
+          fi
+          ssh anv26 "caddy validate --config /tmp/Caddyfile --adapter caddyfile"
 
           # Provision the API key as a root-only environment file.  The value
           # travels over stdin, so it appears in no command line, no log, and
@@ -433,20 +461,28 @@ jobs:
 
           # The signing key becomes root's: the unit hands the service a copy
           # as a credential, so the service's user does not read the file.
-          # The store changes hands when the unit starts.  The last command
-          # fails the deploy if the server does not answer.
+          # The store changes hands when the unit starts.
+          # A reload puts a new Caddyfile in force without dropping a
+          # connection, so Caddy is holding requests before the server
+          # restarts.  The reload is forced and closes the connections Caddy
+          # holds idle, so Caddy is reloaded only when the file changed.
+          # install writes the binary as a new file, so the server keeps
+          # running the old one until the restart.  The last two commands
+          # fail the deploy if the server does not answer, directly and
+          # through Caddy.
           ssh anv26 "\
             sudo install -D -m 0644 /tmp/nova-cache.sysusers /etc/sysusers.d/nova-cache.conf && \
             sudo systemd-sysusers /etc/sysusers.d/nova-cache.conf && \
             sudo chown root:root /etc/nix-cache/secret-key && \
             sudo chmod 600 /etc/nix-cache/secret-key && \
             sudo install -D -m 0644 /tmp/caddy-restart.conf /etc/systemd/system/caddy.service.d/restart.conf && \
-            sudo systemctl stop nova-cache.service && \
+            { cmp -s /tmp/Caddyfile /etc/caddy/Caddyfile || { sudo install -D -m 0644 /tmp/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy.service; }; } && \
             sudo install -m 0755 /tmp/nova-cache-server /usr/local/bin/nova-cache-server && \
             sudo install -m 0644 /tmp/nova-cache.service /etc/systemd/system/nova-cache.service && \
             sudo install -D -m 0644 /tmp/index.html /usr/local/share/nova-cache/index.html && \
-            rm -f /tmp/nova-cache-server /tmp/nova-cache.service /tmp/nova-cache.sysusers /tmp/index.html /tmp/caddy-restart.conf && \
+            rm -f /tmp/nova-cache-server /tmp/nova-cache.service /tmp/nova-cache.sysusers /tmp/index.html /tmp/Caddyfile /tmp/caddy-restart.conf && \
             sudo systemctl daemon-reload && \
-            sudo systemctl start nova-cache.service && \
+            sudo systemctl restart nova-cache.service && \
             sudo systemctl status nova-cache.service --no-pager && \
-            curl --fail --silent --show-error --output /dev/null --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:5000/nix-cache-info"
+            curl --fail --silent --show-error --output /dev/null --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:5000/nix-cache-info && \
+            curl --fail --silent --show-error --output /dev/null --header 'Host: cache.novavero.ai' http://127.0.0.1/nix-cache-info"

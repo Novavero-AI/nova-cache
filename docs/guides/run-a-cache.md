@@ -71,8 +71,14 @@ To keep it running as a service, [`deploy/nova-cache.service`](../../deploy/nova
 is a systemd unit that runs the server as its own user, binds it to
 `127.0.0.1` for a reverse proxy on the same host, and hands it the signing key
 as a credential. Stopping the unit lets the server finish the requests it is
-serving, for up to 30 seconds. The settings the server reads are in
-[Configuration](../../README.md#configuration).
+serving, for up to 30 seconds. [`deploy/Caddyfile`](../../deploy/Caddyfile) is
+the public cache's own Caddy configuration: it serves `http://cache.novavero.ai`
+as plain HTTP behind a Cloudflare tunnel, and holds a request for up to 45
+seconds while the server restarts, sending it once the server is back. For
+your own cache, change the site address, and the scheme and `default_bind` if
+Caddy terminates TLS or listens elsewhere; keep the `reverse_proxy` address the
+same as the server's `--host` and `--port`. The settings the server reads are
+in [Configuration](../../README.md#configuration).
 
 ## Push to it and substitute from it
 
