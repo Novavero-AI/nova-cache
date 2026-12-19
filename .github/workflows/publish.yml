@@ -13,9 +13,14 @@ permissions:
   contents: read
 
 jobs:
+  # The called workflow's server job reads the workflow's runs, and a called
+  # workflow cannot hold a permission its caller does not grant.
   ci:
     name: CI
     uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      actions: read
 
   publish:
     name: Publish to Hackage
