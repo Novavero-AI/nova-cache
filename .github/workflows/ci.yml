@@ -104,7 +104,7 @@ jobs:
           path: ~/.local/bin/ormolu
           key: ormolu-0.9.0.0-${{ runner.os }}
 
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         if: steps.formatter-cache.outputs.cache-hit != 'true'
         with:
           ghc-version: '9.14.1'
@@ -194,7 +194,7 @@ jobs:
         if: runner.os == 'macOS'
         run: sudo xcode-select -s /Library/Developer/CommandLineTools
 
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         id: setup
         with:
           ghc-version: '9.14.1'
@@ -229,7 +229,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         with:
           ghc-version: '9.14.1'
           cabal-version: 'latest'
@@ -249,7 +249,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         id: setup
         with:
           ghc-version: '9.14.1'
@@ -289,7 +289,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         id: setup
         with:
           ghc-version: '9.14.1'
@@ -380,7 +380,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
+      - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         id: setup
         with:
           ghc-version: '9.14.1'
