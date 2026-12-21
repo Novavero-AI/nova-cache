@@ -21,13 +21,13 @@ in `IO`. nova-cache is the protocol layer under
 ## Installation
 
 ```cabal
-build-depends: nova-cache >= 0.14 && < 0.15
+build-depends: nova-cache >= 0.15 && < 0.16
 ```
 
 The codecs are separate sublibraries, named alongside the main library:
 
 ```cabal
-build-depends: nova-cache:{nova-cache, xz, zstandard} >= 0.14 && < 0.15
+build-depends: nova-cache:{nova-cache, xz, zstandard} >= 0.15 && < 0.16
 ```
 
 libbz2 and libzstd are bundled. liblzma comes from the `xz` package, which
