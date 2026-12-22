@@ -81,8 +81,9 @@ rename. `DELETE /<hash>.narinfo` and `POST /reclaim` hold it alone: each waits
 for those holds to end, and a narinfo upload or a rename into `nar/` waits for
 it. So a narinfo is never stored naming a NAR that a reclaim removes. A reclaim
 reads every narinfo while it holds the store, so on a store with many entries
-it holds uploads up for as long as that read takes. One server serves a store
-directory.
+it holds uploads up for as long as that read takes. `GET /reclaim` holds the
+store as a narinfo upload does while it reads, so a removal waits for it. One
+server serves a store directory.
 
 ## Reading
 
@@ -213,6 +214,7 @@ eligible: <n> NARs, <n> bytes; <n> abandoned uploads, <n> bytes
 kept, younger than the minimum age: <n> NARs, <n> uploads
 ```
 
+A count of one is written in the singular, such as `1 NAR` or `1 byte`.
 `unreferenced` and `abandoned` lines come once for each NAR and upload found.
 `POST` writes the same, with `removed:` in place of `unreferenced:` and
 `abandoned:`, a `failed: <path>: <reason>` line for each removal that failed,
