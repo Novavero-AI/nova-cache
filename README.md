@@ -85,6 +85,8 @@ narHash <- withNarSource defaultCaseHack path $ \pull ->
 
 ## Server
 
+From a clone of this repository:
+
 ```bash
 CACHE_API_KEY=change-me cabal run --flag server nova-cache-server -- --port 5000 --store ./nix-cache
 ```
@@ -125,7 +127,7 @@ the closure of its `hello` recipe, its Rust toolchain, and every source the
 set fetches. To use it from Nix, add it to `/etc/nix/nix.conf`. On a
 multi-user install, Nix ignores substituters set by users it does not trust.
 
-```
+```text
 extra-substituters = https://cache.novavero.ai
 extra-trusted-public-keys = cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=
 ```

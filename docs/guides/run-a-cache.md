@@ -129,14 +129,14 @@ curl --fail-with-body -sS -X POST -H "$auth" "$cache/reclaim"
 ```
 
 A reclaim takes only what is at least `min-age-hours` old, 336 hours (two
-weeks) by default, and the request can set it, as in `POST /reclaim?min-age-hours=24`. Set it longer than your longest
-push, since a NAR is unreferenced until its push sends the narinfo.
+weeks) by default, and the request can set it, as in
+`POST /reclaim?min-age-hours=24`. Set it longer than your longest push, since a
+NAR is unreferenced until its push sends the narinfo.
 
 A reclaim that answers `409` removed nothing, and its body says why. Replace or
 delete each narinfo it names and run it again. If you remove every entry, a
 reclaim answers `409`; to remove the NARs then, stop the server and delete
-them. [Reclaim](../reference/http-api.md#reclaim) gives the default age and
-every cause of a `409`.
+them. [Reclaim](../reference/http-api.md#reclaim) gives every cause of a `409`.
 
 A reclaim can run while pushes are in progress, and uploads wait while one
 runs. A narinfo that arrives for a NAR a reclaim removed is refused, and the
