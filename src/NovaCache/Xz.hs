@@ -11,8 +11,8 @@
 -- passes no limit there; the divergence is deliberate hardening and
 -- the cap is a parameter.
 --
--- Concatenated streams decode as one output, matching upstream's
--- @LZMA_CONCATENATED@ decoder in libutil's compression sink.
+-- Concatenated streams decode as one output, as upstream's decoder
+-- accepts them.
 --
 -- This module lives in the public @nova-cache:xz@ sublibrary.  The
 -- @xz@ dependency bundles liblzma's C sources (via @xz-clib@), so no

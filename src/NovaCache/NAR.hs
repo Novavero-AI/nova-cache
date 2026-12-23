@@ -463,9 +463,9 @@ defaultSerialiseOptions =
 -- 'WalkAccess' names throws t'NarWalkError'.
 --
 -- On POSIX the walk reads everything below the root beneath the
--- descriptor of the directory that lists it, as upstream's dump does at
--- 2.36.0, so nothing below the root is reached through a symlink: a
--- directory replaced by a symlink mid-walk is not followed.  The walk
+-- descriptor of the directory that lists it, as upstream's dump does, so
+-- nothing below the root is reached through a symlink: a directory
+-- replaced by a symlink mid-walk is not followed.  The walk
 -- goes on reading the directory it opened, as upstream's does, or
 -- refuses the symlink at the open that meets it.  Under
 -- 'ExecBitFromMode', the default, a file's executable bit comes from
@@ -605,9 +605,8 @@ resolveExecBit resolver entry mode = case resolver of
   ExecBitFromPath ofPath -> ofPath =<< decodeFS (entryPath entry)
 
 -- | Read a regular file's contents: the first bytes, as many as the
--- open reports, as upstream's dump reads the size it recorded
--- (@PosixFileSourceAccessor::readFile@ in posix-source-accessor.cc at
--- 2.36.0).  A file that ends before that size is refused, and so is an
+-- open reports, as upstream's dump reads the size it recorded.  A file
+-- that ends before that size is refused, and so is an
 -- open that finds no regular file ('openWalkedFile'), as the streaming
 -- walk refuses both.
 readFileBytes :: WalkEntry -> IO ByteString
@@ -633,10 +632,8 @@ readFileBytes entry = do
 --
 -- On POSIX an entry below the root is read by its name beneath the
 -- descriptor of the directory that lists it, as upstream's dump reads
--- one (@PosixDirectorySourceAccessor@ in posix-source-accessor.cc at
--- 2.36.0, which gives each directory an accessor over its own
--- descriptor), so no component after the root is reached through a
--- symlink.  A directory replaced while the walk holds it open is still
+-- one, so no component after the root is reached through a symlink.  A
+-- directory replaced while the walk holds it open is still
 -- the directory the walk reads, one replaced by a symlink before the
 -- walk opens it is refused by that open, and one the walk opens again
 -- after it listed it must be the directory it listed ('directoryFd').
@@ -791,9 +788,7 @@ listEntries dir = do
 -- | Open a regular file the walk classified, for reading.  On POSIX the
 -- open is beneath the descriptor of the directory that lists the file
 -- and does not follow a symlink in the file's own place, as upstream's
--- dump's does not (@PosixDirectorySourceAccessor::readFile@ in
--- posix-source-accessor.cc at 2.36.0, through
--- @openFileEnsureBeneathNoSymlinks@), so an entry replaced by a symlink
+-- dump's does not, so an entry replaced by a symlink
 -- after its status was read is refused here, and one replaced by another
 -- type that is not a regular file is refused by the size read after it,
 -- which 'hFileSize' refuses on such a handle.  The open does not block,
@@ -889,9 +884,8 @@ reaching entry call = case entryWithin entry of
 
 -- | The descriptor of a directory of the tree, which the walk opens
 -- beneath its parent's without following a symlink in its place
--- (@O_NOFOLLOW | O_DIRECTORY@, as upstream's
--- @openFileEnsureBeneathNoSymlinks@ opens each component in
--- file-system-at.cc at 2.36.0) and holds open while it reads beneath it.
+-- (@O_NOFOLLOW | O_DIRECTORY@, as upstream opens each component) and holds
+-- open while it reads beneath it.
 --
 -- A walk reads a tree depth first, so a directory it reads next is
 -- either one it holds open or one beneath such a directory, and every
@@ -981,9 +975,8 @@ directoryNames fd = bracket (unsafeOpenDirStreamFd =<< duplicate fd) PosixDir.cl
 
 -- | A duplicate of a descriptor that a child process does not inherit,
 -- as it inherits none of the walk's own: @fcntl@ with
--- @F_DUPFD_CLOEXEC@, as upstream's @dupDescriptor@ duplicates one
--- (unix\/file-descriptor.cc at 2.36.0), where @dup@ makes a duplicate
--- that an exec keeps open.
+-- @F_DUPFD_CLOEXEC@, where @dup@ makes a duplicate that an exec keeps
+-- open.
 duplicate :: Fd -> IO Fd
 duplicate (Fd fd) = Fd <$> throwErrnoIfMinus1 "fcntl" (c_fcntl_dupfd fd dupFdCloexec lowestDescriptor)
   where
@@ -1001,8 +994,7 @@ modeAt dir name =
 
 -- | A symlink's target: @readlinkat@ into a buffer that grows until the
 -- target leaves room in it, since one that fills the buffer may have
--- been cut short, as upstream's @readLinkAt@ grows its own
--- (file-system-at.cc at 2.36.0).
+-- been cut short.
 readLinkAt :: Maybe Fd -> ByteString -> IO ByteString
 readLinkAt dir name = withFilePath name (readInto initialLinkTargetBytes)
   where
@@ -1119,7 +1111,7 @@ data SourceState
 -- continuation exits is closed.
 --
 -- So no pull follows a symlink, but a pull reaches a directory the plan
--- listed by its name again, where upstream's dump at 2.36.0 holds a
+-- listed by its name again, where upstream's dump holds a
 -- directory open while it reads the directory's entries, as
 -- 'serialiseFromPath' does.  A pull refuses a directory it opens again
 -- unless it has the device and inode of the one the plan listed, so it

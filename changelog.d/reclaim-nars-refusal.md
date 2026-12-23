@@ -1,0 +1,1 @@
+- **The refusal of `nova-cache-server reclaim-nars` names the page that describes the requests, `docs/reference/http-api.md`.** It named the README, which does not describe them.

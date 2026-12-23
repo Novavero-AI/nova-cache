@@ -189,7 +189,7 @@ maxSizeFieldDigits :: Int
 maxSizeFieldDigits = 20
 
 -- | The uint64 ceiling (2^64 - 1).  Twenty digits still admit values
--- past it; upstream's @string2Int\<uint64_t\>@ refuses those, so a
+-- past it; upstream's parser refuses those, so a
 -- narinfo carrying one would be signed here and then rejected as
 -- corrupt by every real Nix client.
 maxSizeFieldValue :: Integer

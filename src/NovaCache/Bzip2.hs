@@ -83,9 +83,8 @@ newtype Bzip2Limits = Bzip2Limits
 -- these in 'Left'; the pull source behind 'withBzip2Source' throws
 -- them (see the 'Exception' instance).
 data Bzip2Error
-  = -- | The compressed stream is malformed, truncated, or carries
-    -- trailing bytes that do not start a valid stream (libbz2's
-    -- status, rendered).
+  = -- | The compressed stream is malformed or truncated (libbz2's status,
+    -- rendered).
     Bzip2StreamError !String
   | -- | Decompressed output would exceed the bound (carried here).
     Bzip2OutputOverBound !Word64

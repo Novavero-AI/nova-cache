@@ -104,7 +104,7 @@ main = do
               ++ reclaimNarsCommand
               ++ " is not a subcommand: the server removes unreferenced NARs itself."
               ++ " With the write key, GET /reclaim lists them and POST /reclaim removes them;"
-              ++ " see the README."
+              ++ " see docs/reference/http-api.md."
           exitFailure
     _ -> serve args
 

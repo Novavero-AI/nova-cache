@@ -802,9 +802,8 @@ data NarRefusal
   deriving (Eq, Show)
 
 -- | The file under @nar\/@ a GET for a narinfo's URL is routed to.
--- Upstream requests a relative URL at the cache URI joined by a slash
--- (@HttpBinaryCacheStore::makeRequest@), and Warp cuts the request
--- target at its first @?@ and splits and percent-decodes the path with
+-- Upstream requests a relative URL at the cache URI joined by a slash,
+-- and Warp cuts the request target at its first @?@ and splits and percent-decodes the path with
 -- 'HTTP.decodePathSegments' into 'pathInfo', which is what
 -- 'HTTP.decodePath' does to the same bytes.  An absolute URL is fetched
 -- from its own host, and resolves here to segments no route matches.
@@ -813,7 +812,7 @@ narUrlFileName url = narRoute (fst (HTTP.decodePath ("/" <> TE.encodeUtf8 url)))
 
 -- | Read what a narinfo declares about its NAR.  A writer that omits
 -- FileSize or FileHash is refused rather than half-checked: upstream's
--- @BinaryCacheStore::addToStoreCommon@ and nova-nix's push both always
+-- @nix copy@ and nova-nix's push both always
 -- send them, and the signature this cache adds does not cover them, so
 -- they are the only record of which file the narinfo describes.
 narClaim :: NarInfo -> Either NarRefusal NarClaim
