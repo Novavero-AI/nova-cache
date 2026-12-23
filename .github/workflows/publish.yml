@@ -26,6 +26,10 @@ jobs:
     name: Publish to Hackage
     needs: ci
     runs-on: ubuntu-latest
+    # Holds HACKAGE_TOKEN, and admits main and release tags alone.
+    environment:
+      name: hackage
+      url: https://hackage.haskell.org/package/nova-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
