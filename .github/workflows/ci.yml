@@ -363,6 +363,10 @@ jobs:
     name: Server (arm64)
     needs: [build]
     runs-on: ubuntu-24.04-arm
+    # Holds the deploy's secrets, and admits main alone, so a run that does
+    # not deploy names none.
+    environment:
+      name: ${{ github.ref == 'refs/heads/main' && 'deploy' || '' }}
     # Reading the workflow's runs, below, takes actions: read; a job's
     # permissions replace the workflow's, so contents: read is named again.
     permissions:
