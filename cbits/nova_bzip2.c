@@ -21,8 +21,7 @@ void nova_bzip2_stream_destroy(bz_stream *strm)
     }
 }
 
-/* verbosity 0 and small 0 (the fast algorithm), the arguments
-   upstream Nix's decompression sink passes.  BZ2_bzDecompressInit
+/* verbosity 0 and small 0 (the fast algorithm).  BZ2_bzDecompressInit
    itself rejects a NULL strm with BZ_PARAM_ERROR, so a failed calloc
    surfaces as a status, not a crash. */
 int nova_bzip2_decompress_init(bz_stream *strm)
@@ -31,8 +30,7 @@ int nova_bzip2_decompress_init(bz_stream *strm)
 }
 
 /* Between concatenated streams: tear down and start fresh on the
-   same struct, as upstream's decompression sink does at stream end
-   while input remains. */
+   same struct, at a stream's end while input remains. */
 int nova_bzip2_decompress_reinit(bz_stream *strm)
 {
     int ret = BZ2_bzDecompressEnd(strm);

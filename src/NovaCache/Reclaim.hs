@@ -2,8 +2,7 @@
 -- narinfo names, and the multipart uploads begun there and abandoned.
 --
 -- A client uploads a path's NAR before its narinfo (upstream's
--- @BinaryCacheStore::addToStoreCommon@ does, and so does nova-nix's
--- push), so a NAR whose narinfo is refused, or never sent because the
+-- @nix copy@ does, and so does nova-nix's push), so a NAR whose narinfo is refused, or never sent because the
 -- push died, stays under @nar\/@ with nothing pointing at it, as does a
 -- NAR whose narinfo was removed or replaced by one naming another file.
 -- Which NARs those are is decided purely ('planStore' over a

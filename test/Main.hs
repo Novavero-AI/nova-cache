@@ -1371,7 +1371,7 @@ testWalkFailures =
             outcome <- try (void (NAR.withNarSourceOpts walkOptions {NAR.soExecBit = resolver} root drainSource))
             assertEqual "the access refused, and the entry" (Just (NAR.WalkReadFile, file)) (refusedAccess outcome),
       -- On POSIX the walks read a tree beneath its directories'
-      -- descriptors, as upstream's dump does at 2.36.0, so a directory
+      -- descriptors, as upstream's dump does, so a directory
       -- replaced by a symlink after the walk listed it is not followed to
       -- the symlink's target.  The eager walk holds the directory open
       -- across the swap and goes on reading the one it listed, as
@@ -1506,7 +1506,7 @@ testWalkFailures =
       -- directory's descriptor, and the stock resolver takes a file's
       -- executable bit from the status that classified it, so no read is
       -- by a path: a tree whose paths pass PATH_MAX archives with each
-      -- file's own bit, as upstream's dump archives it at 2.36.0.
+      -- file's own bit, as upstream's dump archives it.
       test "a walk archives the executable bits of files whose paths are longer than PATH_MAX" $
         withPastPathMax $ \root ->
           expectArchive
@@ -1994,7 +1994,7 @@ testNarInfo =
                 pure False
               Right ni -> assertEqual "uint64 max" 18446744073709551615 (NarInfo.niNarSize ni),
       -- Twenty digits still fit values past 2^64 - 1; upstream's
-      -- string2Int<uint64_t> refuses them, so signing one here would
+      -- parser refuses them, so signing one here would
       -- produce a narinfo every real client rejects as corrupt.
       test "a 20-digit size above the uint64 maximum rejects" $
         let overCap =
