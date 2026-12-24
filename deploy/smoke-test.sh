@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Start nova-cache.service on this machine as the deploy installs it, and
-# check what the unit's sandbox could break: that the server starts, reads
-# its signing key and the root page the unit names, accepts an
-# authenticated write and refuses another, that a store another user owned
-# becomes the service's, and that the server answers on loopback alone.  It
-# then stops the unit during a download, which must finish.  Behind a Caddy
-# running deploy/Caddyfile, it checks that a GET and a PUT made while the
-# unit is stopped are held and answered once it starts, that a download in
-# progress when Caddy reloads finishes, and that restarting the unit under a
-# download, as the deploy does, refuses the unit's port at once, answers a GET
-# and a PUT made meanwhile, and ends the stop without systemd killing the
-# server.
+# check what the unit's sandbox could break: that the server starts, notes
+# its record of servings in the store, reads its signing key and the root
+# page the unit names, accepts an authenticated write and refuses another,
+# that a store another user owned becomes the service's, and that the server
+# answers on loopback alone.  It then stops the unit during a download, which
+# must finish.  Behind a Caddy running deploy/Caddyfile, it checks that a GET
+# and a PUT made while the unit is stopped are held and answered once it
+# starts, that a download in progress when Caddy reloads finishes, and that
+# restarting the unit under a download, as the deploy does, refuses the unit's
+# port at once, answers a GET and a PUT made meanwhile, and ends the stop
+# without systemd killing the server.
 #
 # The keys are made here and stand in for the host's.  The machine is a
 # throwaway: the script installs into /usr/local/bin, /etc and /var/lib and
@@ -41,8 +41,8 @@ readonly RESTART_PUT_NAR=4${NAR#0}
 readonly LARGE_NAR=2${NAR#0}
 readonly LARGE_MIB=64
 readonly DOWNLOAD_RATE=16M
-# Seconds to wait for a download to begin or for the server to answer, and
-# the pause between looks.
+# Seconds to wait for a download to begin, for the server to answer or for
+# its record of servings, and the pause between looks.
 readonly WAIT_SECONDS=10
 readonly POLL_SECONDS=0.1
 # Seconds a stop has to refuse the server's port: a stop closes it at once,
@@ -171,6 +171,11 @@ sudo systemctl start nova-cache.service
 wait_for_server || fail "the server does not answer on loopback"
 [ "$(systemctl is-active nova-cache.service)" = active ] || fail "the service is not active"
 pass "the server runs under the unit and answers on loopback"
+
+# Only the service's user and root can read the file.
+wait_until "$WAIT_SECONDS" sudo grep -q -s '^Noted: ' "$STORE/servings" ||
+  fail "the server noted no record of servings in $STORE/servings"
+pass "the server notes its record of servings"
 
 # The server logs the public key of the signing key it loaded.
 sudo journalctl -u nova-cache.service --no-pager | grep -q -F "public key: $SIGNING_KEY_NAME:" ||

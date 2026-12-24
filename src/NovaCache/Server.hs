@@ -19,6 +19,7 @@
 -- DELETE \/\<hash\>.narinfo      narinfo removed, its NAR left for a reclaim (authenticated)
 -- GET    \/reclaim             what POST \/reclaim would remove (authenticated)
 -- POST   \/reclaim             NARs no narinfo names, and abandoned uploads, removed (authenticated)
+-- GET    \/expired             entries nothing has asked for in a while (authenticated)
 --
 -- POST \/nar\/\<file\>\/uploads              begin a multipart upload (authenticated)
 -- PUT  \/nar\/\<file\>\/uploads\/\<id\>\/\<n\>     part n, streamed to disk under the same cap (authenticated)
@@ -61,8 +62,12 @@ module NovaCache.Server
     -- * Reclaim
     parseMinimumAge,
 
+    -- * Expired entries
+    parseRetention,
+
     -- * Handler pieces (exported for tests)
     requireAuth,
+    serveNarInfo,
     readBodyLimited,
     withLimitedBody,
     decodeAndValidate,
@@ -84,6 +89,7 @@ module NovaCache.Server
 where
 
 import Control.Exception (IOException, try)
+import Control.Monad (when)
 import Data.Bifunctor (first)
 import Data.ByteArray (constEq)
 import Data.ByteString (ByteString)
@@ -93,11 +99,16 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Either (lefts)
 import Data.Foldable (toList)
 import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (sortOn)
+import Data.List.NonEmpty (NonEmpty)
+import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Read as TR
-import Data.Time.Clock (NominalDiffTime, getCurrentTime)
+import Data.Time.Clock (NominalDiffTime, UTCTime, getCurrentTime)
+import Data.Time.Format (defaultTimeLocale, formatTime)
 import GHC.Clock (getMonotonicTime)
 import qualified Network.HTTP.Types as HTTP
 import Network.Wai
@@ -114,6 +125,15 @@ import Network.Wai
     requestMethod,
     responseFile,
     responseLBS,
+  )
+import NovaCache.Expiry
+  ( Entry (..),
+    ExpiryBlocked (..),
+    ExpiryList (..),
+    ExpiryPlan (..),
+    defaultRetention,
+    listExpired,
+    minimumRetention,
   )
 import NovaCache.Hash (NixHash, formatNixHash, hashFinalize, hashInit, hashUpdate, parseNixHash)
 import NovaCache.NarInfo (NarInfo (..), parseNarInfo, renderNarInfo)
@@ -138,6 +158,7 @@ import NovaCache.Store
     NarRemoveResult (..),
     NarWriteResult (..),
     PartWriteResult (..),
+    ServingLost (..),
     StagedUpload (..),
     UploadId,
     UploadRemoveResult (..),
@@ -151,6 +172,7 @@ import NovaCache.Store
     parsePartNumber,
     parseUploadId,
     readNarInfo,
+    recordNarInfoServed,
     removeNarInfo,
     renderPartNumber,
     renderUploadId,
@@ -207,6 +229,15 @@ reclaimRouteSegment = "reclaim"
 -- hours.
 minAgeHoursParam :: Text
 minAgeHoursParam = "min-age-hours"
+
+-- | Path of the list of expired entries.
+expiredRouteSegment :: Text
+expiredRouteSegment = "expired"
+
+-- | The query parameter that sets how long an entry is kept unused, in
+-- whole hours.
+retentionHoursParam :: Text
+retentionHoursParam = "retention-hours"
 
 secondsPerHour :: NominalDiffTime
 secondsPerHour = 3600
@@ -300,15 +331,14 @@ cacheApp cfg req respond = case (routeMethod, pathInfo req) of
   ("POST", [segment])
     | segment == reclaimRouteSegment ->
         requireAuth cfg req respond (reclaimRequest cfg req respond RemoveReclaimable)
+  -- GET /expired - read across the whole store, so authenticated too
+  ("GET", [segment])
+    | segment == expiredRouteSegment ->
+        requireAuth cfg req respond (expiredRequest cfg req respond)
   -- GET /<hash>.narinfo
   ("GET", [hashNarinfo])
-    | Just hashKey <- T.stripSuffix narInfoSuffix hashNarinfo -> do
-        result <- readNarInfo (scStore cfg) hashKey
-        case result of
-          Just content ->
-            respond (responseLBS HTTP.status200 narInfoHeaders (BL.fromStrict content))
-          Nothing ->
-            respond notFound
+    | Just hashKey <- T.stripSuffix narInfoSuffix hashNarinfo ->
+        serveNarInfo cfg req respond hashKey getCurrentTime
   -- GET /nar/<file> - handed to the transport layer as a file so the
   -- OS streams it; a multi-GB NAR never transits the Haskell heap.
   ("GET", segments)
@@ -352,6 +382,28 @@ cacheApp cfg req respond = case (routeMethod, pathInfo req) of
 narRoute :: [Text] -> Maybe Text
 narRoute [segment, fileName] | segment == narRouteSegment = Just fileName
 narRoute _ = Nothing
+
+-- | Serve a narinfo, recording its use at the time from @clock@, which is
+-- what the choice of expired entries rests on.  A use that cannot be
+-- recorded is logged, with what became of the record, and does not keep
+-- the narinfo from the client.
+serveNarInfo :: ServerConfig -> Request -> (Response -> IO ResponseReceived) -> Text -> IO UTCTime -> IO ResponseReceived
+serveNarInfo cfg req respond hashKey clock = do
+  stored <- readNarInfo (scStore cfg) hashKey
+  case stored of
+    Nothing -> respond notFound
+    Just content -> do
+      recorded <- recordNarInfoServed (scStore cfg) hashKey clock
+      either (logWarn req . lostMessage) pure recorded
+      respond (responseLBS HTTP.status200 narInfoHeaders (BL.fromStrict content))
+  where
+    lostMessage (RecordBegunAgain err) =
+      "SERVINGLOST: the record of servings begins again: " <> show err
+    lostMessage (RecordBroken err unwritten) =
+      "SERVINGLOST: the record of servings is wrong from here and could not begin again: "
+        <> show err
+        <> "; "
+        <> show unwritten
 
 -- | Validate a narinfo upload, check it against the NAR it names, then
 -- sign and store it.  A narinfo for a path the cache holds replaces it,
@@ -638,21 +690,26 @@ reclaimRequest cfg req respond mode = case parseMinimumAge (queryString req) of
       RemoveReclaimable -> fmap renderReclaimed <$> reclaim store minimumAge getCurrentTime
 
 -- | A reclaim's minimum age from its request's query: 'defaultMinimumAge'
--- with no query, or @min-age-hours@ given once, as a whole number of
--- hours in canonical decimal.  Any other parameter is refused rather
--- than ignored, so a misspelled one never runs a removal at an age the
--- operator did not choose.
+-- with no query, or @min-age-hours@ ('parseHours').
 parseMinimumAge :: HTTP.Query -> Either Text NominalDiffTime
-parseMinimumAge query = case query of
-  [] -> Right defaultMinimumAge
+parseMinimumAge = parseHours minAgeHoursParam defaultMinimumAge
+
+-- | A length of time from a request's query: the given default with no
+-- query, or the named parameter given once, as a whole number of hours
+-- in canonical decimal.  Any other parameter is refused rather than
+-- ignored, so a misspelled one never runs a removal at an age the
+-- operator did not choose.
+parseHours :: Text -> NominalDiffTime -> HTTP.Query -> Either Text NominalDiffTime
+parseHours param byDefault query = case query of
+  [] -> Right byDefault
   [(key, Just value)]
-    | key == TE.encodeUtf8 minAgeHoursParam,
+    | key == TE.encodeUtf8 param,
       Right digits <- TE.decodeUtf8' value,
       Just hours <- parseWholeNumber digits ->
         Right (fromInteger hours * secondsPerHour)
-  _ -> Left ("the query takes one parameter, " <> minAgeHoursParam <> ", a whole number of hours")
+  _ -> Left ("the query takes one parameter, " <> param <> ", a whole number of hours")
 
--- | Whole hours in an age 'parseMinimumAge' read.
+-- | Whole hours in a time 'parseHours' read.
 wholeHours :: NominalDiffTime -> Integer
 wholeHours age = floor (age / secondsPerHour)
 
@@ -695,19 +752,23 @@ renderReclaimed done =
 -- | What blocks a reclaim, in a 409's body.
 renderBlocked :: ReclaimBlocked -> [Text]
 renderBlocked (UnresolvedNarInfos unresolved) =
-  map unresolvedLine (toList unresolved)
+  unresolvedLines unresolved
     ++ [ counted (length unresolved) "unresolved narinfo"
            <> ": a reclaim removes nothing while one is unresolved, since the NAR it names"
            <> " would look unreferenced.  Replace or delete each and try again."
        ]
-  where
-    unresolvedLine u =
-      "unresolved: " <> T.pack (takeFileName (unresolvedPath u)) <> narInfoSuffix <> ": " <> T.pack (unresolvedReason u)
 renderBlocked NoNarInfos =
   [ "the store holds NARs and no narinfo: a reclaim removes nothing, since a store that lost"
       <> " its narinfos looks the same as one whose every NAR is unreferenced.  Restore the"
       <> " narinfos; if none was referenced, stop the server and remove the NARs."
   ]
+
+-- | A line to each narinfo that blocks a run, with the reason.
+unresolvedLines :: NonEmpty Unresolved -> [Text]
+unresolvedLines = map unresolvedLine . toList
+  where
+    unresolvedLine u =
+      "unresolved: " <> T.pack (takeFileName (unresolvedPath u)) <> narInfoSuffix <> ": " <> T.pack (unresolvedReason u)
 
 -- | How many NARs and abandoned uploads, and how many bytes each hold.
 reclaimTotals :: [NarFile] -> [StagedUpload] -> Text
@@ -738,6 +799,103 @@ describeUpload upload = uploadPath upload <> " (" <> counted (suSize upload) "by
 uploadPath :: StagedUpload -> Text
 uploadPath upload =
   narPath (suFileName upload) <> "/" <> uploadsRouteSegment <> "/" <> renderUploadId (suUploadId upload)
+
+-- ---------------------------------------------------------------------------
+-- Expired entries
+-- ---------------------------------------------------------------------------
+
+-- | Answer @GET \/expired@ with the entries unused for the retention
+-- period the query sets ('parseRetention') that no entry in use needs,
+-- as a report in plain text.  It removes nothing.  A list that cannot
+-- be made is a 409 saying why, as it is while nothing notes the store's
+-- record of servings ('NovaCache.Store.withServingsNoted'), and a store
+-- that cannot be scanned is the server's own failure, as for a reclaim.
+expiredRequest :: ServerConfig -> Request -> (Response -> IO ResponseReceived) -> IO ResponseReceived
+expiredRequest cfg req respond = case parseRetention (queryString req) of
+  Left err -> do
+    logWarn req ("BADQUERY: " <> T.unpack err)
+    respond (badRequest err)
+  Right retention -> do
+    result <- try (listExpired (scStore cfg) retention getCurrentTime)
+    case result of
+      Left err -> do
+        logWarn req ("EXPIREDSCAN: " <> show (err :: IOException))
+        respond (responseLBS HTTP.status500 textHeaders "the store could not be scanned")
+      Right (Left blocked) -> do
+        logWarn req "EXPIREDBLOCKED"
+        respond (responseLBS HTTP.status409 uncachedHeaders (textLines (renderExpiryBlocked retention blocked)))
+      Right (Right list) ->
+        respond (responseLBS HTTP.status200 uncachedHeaders (textLines (renderExpired retention list)))
+
+-- | How long an entry is kept unused, from a request's query:
+-- 'defaultRetention' with no query, or @retention-hours@ ('parseHours'),
+-- which is at least 'minimumRetention'.
+parseRetention :: HTTP.Query -> Either Text NominalDiffTime
+parseRetention query = do
+  retention <- parseHours retentionHoursParam defaultRetention query
+  when (retention < minimumRetention) $
+    Left (retentionHoursParam <> " must be at least " <> showText (wholeHours minimumRetention))
+  pure retention
+
+-- | The report on expired entries: the times they were judged by, the
+-- entries, the longest unused first, then the totals.  The NARs counted
+-- are those only expired entries name, which are what a removal would
+-- free.
+renderExpired :: NominalDiffTime -> ExpiryList -> [Text]
+renderExpired retention list =
+  [ "server time: " <> renderTime (elTime list),
+    "recorded since: " <> renderTime (elRecordedSince list),
+    retentionLine retention
+  ]
+    ++ map expiredLine (sortOn enLastUsed (epExpired plan))
+    ++ [ "expired: "
+           <> counted (length (epExpired plan)) "path"
+           <> "; "
+           <> counted (Map.size freed) "NAR"
+           <> ", "
+           <> counted (sum freed) "byte",
+         "kept: "
+           <> counted (length (epUsed plan)) "path"
+           <> " used within the retention, "
+           <> counted (length (epNeeded plan)) "path"
+           <> " those refer to"
+       ]
+  where
+    plan = elPlan list
+    expiredLine entry = "expired: " <> enStorePath entry <> " (last used " <> renderTime (enLastUsed entry) <> ")"
+    freed = Map.restrictKeys (elNarSizes list) (Set.difference (narsOf (epExpired plan)) (narsOf (epUsed plan ++ epNeeded plan)))
+    narsOf = Set.fromList . map enNar
+
+-- | What keeps expired entries from being listed, in a 409's body.
+renderExpiryBlocked :: NominalDiffTime -> ExpiryBlocked -> [Text]
+renderExpiryBlocked _ (UnreadableEntries unreadable) =
+  unresolvedLines unreadable
+    ++ [ counted (length unreadable) "unresolved narinfo"
+           <> ": no entry is listed while one is unresolved, since what it refers to"
+           <> " would look unused.  Replace or delete each and try again."
+       ]
+renderExpiryBlocked _ NoRecord =
+  [ "the store has no unbroken record of what it serves, so an entry in use would look unused.  The"
+      <> " server notes one while it runs, and logs why when it cannot."
+  ]
+renderExpiryBlocked retention (RecordTooShort since) =
+  [ retentionLine retention,
+    "the store has recorded what it serves since "
+      <> renderTime since
+      <> ", which is less than the retention ago: an entry in use before that would look unused."
+  ]
+renderExpiryBlocked retention NothingUsed =
+  [ retentionLine retention,
+    "no entry was used within the retention: none is listed, since a server whose clock is wrong"
+      <> " finds the same as one whose every entry is unused."
+  ]
+
+retentionLine :: NominalDiffTime -> Text
+retentionLine retention = "retention: " <> counted (wholeHours retention) "hour"
+
+-- | A time in UTC, to the second.
+renderTime :: UTCTime -> Text
+renderTime = T.pack . formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ"
 
 -- ---------------------------------------------------------------------------
 -- Validation pipeline
@@ -1099,8 +1257,8 @@ htmlHeaders :: HTTP.ResponseHeaders
 htmlHeaders = [(HTTP.hContentType, "text/html; charset=utf-8")]
 
 -- | Headers for the authenticated answers that read across the store
--- (the hash listing, a reclaim's report): they change with every upload,
--- so intermediaries must never cache them.
+-- (the hash listing, the reports on a reclaim and on expired entries):
+-- they change with every upload, so intermediaries must never cache them.
 uncachedHeaders :: HTTP.ResponseHeaders
 uncachedHeaders =
   [ (HTTP.hContentType, "text/plain"),

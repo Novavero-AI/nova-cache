@@ -16,7 +16,7 @@ import qualified Network.Wai.Handler.Warp as Warp
 import Network.Wai.Middleware.RequestLogger (logStdout)
 import NovaCache.Server (ServerConfig (..), cacheApp, defaultRootResponse, htmlRootResponse, onExceptionResponse)
 import NovaCache.Signing (SecretKey, normalizeKeyText, parseSecretKey, renderPublicKey, toPublicKey)
-import NovaCache.Store (newFileStore)
+import NovaCache.Store (newFileStore, withServingsNoted)
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitFailure)
 import System.IO (BufferMode (LineBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
@@ -180,7 +180,10 @@ serve args = do
           $ Warp.setInstallShutdownHandler stopOnTerminate
           $ Warp.setGracefulShutdownTimeout (Just shutdownGraceSeconds)
           $ Warp.setOnExceptionResponse onExceptionResponse Warp.defaultSettings
-  Warp.runSettings settings (requestLogger (cacheApp cfg))
+      warnUnnoted err =
+        hPutStrLn stderr ("WARNING: the record of servings, which GET /expired needs, could not be noted: " ++ show err)
+  withServingsNoted store warnUnnoted $
+    Warp.runSettings settings (requestLogger (cacheApp cfg))
 
 -- ---------------------------------------------------------------------------
 -- Shutdown

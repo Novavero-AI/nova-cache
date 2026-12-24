@@ -107,6 +107,16 @@ List the hash of every entry, one to a line:
 curl --fail-with-body -sS -H "$auth" "$cache/narinfo-hashes"
 ```
 
+List the entries that nobody has asked for in 90 days and that no entry asked
+for since needs, with the space they take. The answer is `409` until the server
+has recorded what it serves for that long. `?retention-hours=1440` asks for 60
+days in place of 90, and 31 days is the least. This removes nothing, and
+[a listed entry can still be wanted](../reference/http-api.md#expired-entries):
+
+```sh
+curl --fail-with-body -sS -H "$auth" "$cache/expired"
+```
+
 Remove an entry. `HASH` stands for its hash. The path stops being
 substitutable at once, but its NAR stays under `nar/`, and is still served,
 until a reclaim removes it:
@@ -147,6 +157,6 @@ substituter.
 ## Where to go next
 
 - [The HTTP API](../reference/http-api.md): every request the server answers,
-  and the report a reclaim returns.
+  and the reports on expired entries and on a reclaim.
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli): `push`,
   the `key` commands and the substituter settings.
