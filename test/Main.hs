@@ -4,7 +4,7 @@
 module Main (main) where
 
 import Control.Concurrent (MVar, ThreadId, forkFinally, killThread, myThreadId, newEmptyMVar, putMVar, takeMVar, yield)
-import Control.Exception (AsyncException (ThreadKilled, UserInterrupt), Exception, IOException, SomeException, bracket_, displayException, finally, fromException, throwTo, try)
+import Control.Exception (AsyncException (ThreadKilled, UserInterrupt), Exception, IOException, SomeException, bracket_, displayException, evaluate, finally, fromException, throw, throwTo, try)
 import Control.Monad (guard, replicateM, void, when, zipWithM)
 import qualified Crypto.PubKey.Ed25519 as Ed25519
 import Data.Bits (shiftR, (.&.))
@@ -18,14 +18,16 @@ import Data.Either (isLeft, isRight)
 import Data.Foldable (toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf, isSuffixOf, sort, (\\))
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Time.Calendar (fromGregorian)
-import Data.Time.Clock (NominalDiffTime, UTCTime (..), addUTCTime, diffUTCTime, getCurrentTime, nominalDay)
+import Data.Time.Calendar (Day (ModifiedJulianDay), fromGregorian)
+import Data.Time.Clock (NominalDiffTime, UTCTime (..), addUTCTime, diffUTCTime, getCurrentTime, nominalDay, picosecondsToDiffTime)
 import Data.Traversable (for)
 import Data.Word (Word64, Word8)
 import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
@@ -34,6 +36,7 @@ import qualified Network.HTTP.Types as HTTP
 import Network.Wai (RequestBodyLength (..), defaultRequest, pathInfo, queryString, requestBodyLength, requestHeaders, requestMethod)
 import qualified Network.Wai.Test as WT
 import qualified NovaCache.Base32 as Base32
+import qualified NovaCache.Expiry as Expiry
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.NAR.Stream as Stream
@@ -44,7 +47,7 @@ import qualified NovaCache.Signing as Signing
 import qualified NovaCache.Store as Store
 import qualified NovaCache.StorePath as StorePath
 import qualified NovaCache.Validate as Validate
-import System.Directory (Permissions, createDirectory, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, emptyPermissions, getPermissions, getTemporaryDirectory, listDirectory, readable, removeDirectoryRecursive, removeFile, searchable, setModificationTime, setOwnerExecutable, setOwnerReadable, setOwnerSearchable, setPermissions)
+import System.Directory (Permissions, createDirectory, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, emptyPermissions, getModificationTime, getPermissions, getTemporaryDirectory, listDirectory, readable, removeDirectoryRecursive, removeFile, searchable, setModificationTime, setOwnerExecutable, setOwnerReadable, setOwnerSearchable, setPermissions)
 import System.Exit (exitFailure, exitSuccess)
 import System.FilePath ((</>))
 import System.IO (hFlush, stdout)
@@ -174,11 +177,13 @@ main = do
       testSigning,
       testFileStore,
       testReclaim,
+      testExpiry,
       testValidate,
       testServer,
       testStoredNarCheck,
       testMultipartUpload,
-      testRemoval
+      testRemoval,
+      testExpired
     ]
 
 -- ---------------------------------------------------------------------------
@@ -2566,6 +2571,270 @@ testReclaim =
         pure (ok1 && ok2)
     ]
 
+-- ---------------------------------------------------------------------------
+-- Expiry tests
+-- ---------------------------------------------------------------------------
+
+testExpiry :: IO Bool
+testExpiry =
+  runGroup
+    "Expiry"
+    [ test "property: a selection keeps every entry, and expires only those unused for the retention" $
+        checkProperty $
+          forAll genMinimumAge $ \retention ->
+            forAll genEntries $ \entries ->
+              let plan = Expiry.selectExpired retention referenceTime entries
+                  unused entry = diffUTCTime referenceTime (Expiry.enLastUsed entry) >= retention + Store.useResolution
+               in (sort (map Expiry.enHash (keptEntries plan ++ Expiry.epExpired plan)) === sort (map Expiry.enHash entries))
+                    .&&. all unused (Expiry.epExpired plan ++ Expiry.epNeeded plan)
+                    .&&. not (any unused (Expiry.epUsed plan)),
+      test "property: no entry kept refers to one that expired" $
+        checkProperty $
+          forAll genMinimumAge $ \retention ->
+            forAll genEntries $ \entries ->
+              let plan = Expiry.selectExpired retention referenceTime entries
+                  expired = Set.fromList (map Expiry.enHash (Expiry.epExpired plan))
+               in all (Set.disjoint expired . Expiry.enReferences) (keptEntries plan),
+      test "property: an unused entry is kept only when another kept entry refers to it" $
+        checkProperty $
+          forAll genMinimumAge $ \retention ->
+            forAll genEntries $ \entries ->
+              let plan = Expiry.selectExpired retention referenceTime entries
+                  refersTo hash entry = Expiry.enHash entry /= hash && Set.member hash (Expiry.enReferences entry)
+               in all (\entry -> any (refersTo (Expiry.enHash entry)) (keptEntries plan)) (Expiry.epNeeded plan),
+      test "a library two references away from a program in use is kept, and a cycle nothing uses expires" $ do
+        let year = 365 * nominalDay
+            entries =
+              [ entryUsed "program" ["program", "middle"] 0,
+                entryUsed "middle" ["library", "absent"] year,
+                entryUsed "library" [] year,
+                entryUsed "one" ["other"] year,
+                entryUsed "other" ["one", "library"] year
+              ]
+            plan = Expiry.selectExpired Expiry.defaultRetention referenceTime entries
+        ok1 <- assertEqual "used" ["program"] (map Expiry.enHash (Expiry.epUsed plan))
+        ok2 <- assertEqual "needed" ["middle", "library"] (map Expiry.enHash (Expiry.epNeeded plan))
+        ok3 <- assertEqual "expired" ["one", "other"] (map Expiry.enHash (Expiry.epExpired plan))
+        pure (ok1 && ok2 && ok3),
+      test "an entry expires once unused for the retention and the hour its record can be behind" $ do
+        let limit = Expiry.defaultRetention + Store.useResolution
+            expiredAt age = map Expiry.enHash (Expiry.epExpired (Expiry.selectExpired Expiry.defaultRetention referenceTime [entryUsed "edge" [] age]))
+        assertEqual "expired" [["edge"], []] (map expiredAt [limit, limit - 1]),
+      test "an unreadable narinfo, a record that does not hold or is short, and a store nothing used block the choice" $ do
+        let ago age = addUTCTime (negate age) referenceTime
+            year = 365 * nominalDay
+            recorded since noted = Just (Store.Servings (ago since) (ago noted))
+            unbroken = recorded Expiry.defaultRetention 0
+            short = Expiry.defaultRetention - 1
+            used = entryUsed "used" [] 0
+            old = entryUsed "old" [] year
+            broken = Reclaim.Unresolved "narinfo/broken" "missing field"
+            choice entries unreadable servings =
+              Expiry.elPlan
+                <$> Expiry.planExpiry
+                  Expiry.defaultRetention
+                  Expiry.ExpiryScan
+                    { Expiry.esEntries = entries,
+                      Expiry.esUnreadable = unreadable,
+                      Expiry.esNarSizes = Map.empty,
+                      Expiry.esServings = servings,
+                      Expiry.esTime = referenceTime
+                    }
+        ok1 <- assertEqual "unreadable" (Left (Expiry.UnreadableEntries (broken :| []))) (choice [used] [broken] unbroken)
+        ok2 <-
+          assertEqual
+            "none, one noted too long ago, one noted after the scan"
+            (replicate 3 (Left Expiry.NoRecord))
+            (map (choice [used, old] []) [Nothing, recorded year (Store.longestGap + 1), recorded year (-1)])
+        ok3 <- assertEqual "short" (Left (Expiry.RecordTooShort (ago short))) (choice [used, old] [] (recorded short 0))
+        ok4 <- assertEqual "nothing used" (Left Expiry.NothingUsed) (choice [old] [] unbroken)
+        ok5 <- assertEqual "an empty store" (Right (Expiry.ExpiryPlan [] [] [])) (choice [] [] unbroken)
+        ok6 <-
+          assertEqual
+            "just long enough, and noted just in time"
+            (Right (Expiry.ExpiryPlan [old] [] [used]))
+            (choice [used, old] [] (recorded Expiry.defaultRetention Store.longestGap))
+        pure (ok1 && ok2 && ok3 && ok4 && ok5 && ok6),
+      test "an entry holds the hashes its narinfo refers to, and a reference that is no store path fails it" $ do
+        let entryOf references =
+              Expiry.storedEntry "key" referenceTime (Right (TE.encodeUtf8 (NarInfo.renderNarInfo (mkValidNarInfo {NarInfo.niReferences = references}))))
+            hashes = [T.replicate 32 "a", T.replicate 32 "b"]
+        ok1 <- assertEqual "references" (Right (Set.fromList hashes)) (Expiry.enReferences <$> entryOf (map (<> "-dep-1.0") hashes))
+        ok2 <- assertTrue "an absolute reference" (isLeft (entryOf ["/nix/store/" <> T.replicate 32 "a" <> "-dep-1.0"]))
+        ok3 <- assertTrue "an unreadable narinfo" (isLeft (Expiry.storedEntry "key" referenceTime (Left (userError "permission denied"))))
+        pure (ok1 && ok2 && ok3),
+      test "an entry is forced with the result that holds it" $ do
+        let contents = Right (TE.encodeUtf8 (NarInfo.renderNarInfo mkValidNarInfo))
+        forced <- tryIO (evaluate (Expiry.storedEntry "key" (throw (userError "a field was forced")) contents))
+        assertTrue "forced" (isLeft forced),
+      test "a scan reads the narinfos, then the record, then the clock" $ do
+        tmpDir <- createTestDir
+        store <- Store.newFileStore tmpDir
+        _ <- Store.writeNarInfo store "listed" "not a narinfo"
+        noting <- newEmptyMVar
+        resume <- newEmptyMVar
+        -- A note reads its clock while it holds the record, so the scan
+        -- stops where it reads the record.
+        (_, noted) <- spawn (Store.noteServings store (putMVar noting () >> takeMVar resume >> pure referenceTime))
+        takeMVar noting
+        let later = addUTCTime 60 referenceTime
+        (scanning, scanned) <- spawn (Expiry.scanEntries store (Store.noteServings store (pure later) >> pure later))
+        standing <- settle scanning
+        removeFile (tmpDir ++ "/narinfo/listed")
+        putMVar resume ()
+        _ <- takeMVar noted
+        scan <- described <$> takeMVar scanned
+        removeDirectoryRecursive tmpDir
+        ok1 <- assertEqual "the scan, while the record is held" BlockedElsewhere standing
+        ok2 <- assertEqual "narinfos read before the record" (Right 1) (length . Expiry.esUnreadable <$> scan)
+        ok3 <- assertEqual "record read before the clock" (Right (Just (Store.Servings referenceTime referenceTime))) (Expiry.esServings <$> scan)
+        ok4 <- assertEqual "time" (Right later) (Expiry.esTime <$> scan)
+        pure (ok1 && ok2 && ok3 && ok4),
+      test "a removal waits while the expired entries are listed" $ do
+        tmpDir <- createTestDir
+        store <- Store.newFileStore tmpDir
+        reading <- newEmptyMVar
+        resume <- newEmptyMVar
+        (_, listed) <- spawn (Expiry.listExpired store Expiry.defaultRetention (putMVar reading () >> takeMVar resume >> pure referenceTime))
+        takeMVar reading
+        (removal, removed) <- spawn (Store.withRemoval store (pure ()))
+        standing <- settle removal
+        putMVar resume ()
+        _ <- takeMVar listed
+        _ <- takeMVar removed
+        removeDirectoryRecursive tmpDir
+        assertEqual "the removal, during the listing" AtGate standing,
+      -- The record of servings
+
+      test "property: a record reads back as it was written" $
+        checkProperty $
+          forAll genServings $ \servings ->
+            Store.parseServings (Store.renderServings servings) === Just servings,
+      test "a record is two lines of times, and nothing else is one" $ do
+        let servings = Store.Servings referenceTime (addUTCTime 90.5 referenceTime)
+            written = "Since: 2026-10-09T00:00:00Z\nNoted: 2026-10-09T00:01:30.5Z\n"
+        ok1 <- assertEqual "written" written (Store.renderServings servings)
+        ok2 <- assertEqual "refused" [Nothing, Nothing, Nothing] (map Store.parseServings ["", BS.take 40 written, written <> "Noted: now\n"])
+        pure (ok1 && ok2),
+      test "property: a note keeps the start within an hour of the last, and begins the record again otherwise" $
+        checkProperty $
+          forAll genServings $ \held ->
+            forAll (oneof [choose (-7200, 7200), elements [-1, 0, 3600, 3601]]) $ \seconds ->
+              let now = addUTCTime (fromInteger seconds) (Store.svNoted held)
+                  start = if seconds >= 0 && seconds <= 3600 then Store.svSince held else now
+               in Store.continueServings (Just held) now === Store.Servings start now,
+      test "a restart within the hour keeps the start, and a longer stop, a clock gone back or a damaged file begins the record again" $ do
+        tmpDir <- createTestDir
+        let noteAt seconds = do
+              restarted <- Store.newFileStore tmpDir
+              _ <- Store.noteServings restarted (pure (secondsIn seconds))
+              Store.currentServings restarted
+        noted <- traverse noteAt [0, 3600, 7201, 7200]
+        BS.writeFile (tmpDir ++ "/servings") ""
+        repaired <- noteAt 7300
+        removeDirectoryRecursive tmpDir
+        assertEqual
+          "records"
+          [Just (Store.Servings (secondsIn since) (secondsIn at)) | (since, at) <- [(0, 0), (0, 3600), (7201, 7201), (7200, 7200), (7300, 7300)]]
+          (noted ++ [repaired]),
+      test "a serving is recorded unless the time held is under an hour old or in the future, and an absent narinfo needs no record" $
+        withNarInfoStore $ \store path -> do
+          let servedAfter seconds = do
+                setModificationTime path (secondsIn (negate seconds))
+                outcome <- Store.recordNarInfoServed store "served" (pure referenceTime)
+                (,) outcome <$> getModificationTime path
+          served <- traverse servedAfter [3600, 3599, -60]
+          absent <- Store.recordNarInfoServed store "absent" (pure referenceTime)
+          record <- Store.currentServings store
+          ok1 <- assertEqual "times" [(Right (), secondsIn at) | at <- [0, -3599, 60]] served
+          ok2 <- assertEqual "absent" (Right ()) absent
+          ok3 <- assertEqual "record" (Just (Store.Servings referenceTime referenceTime)) record
+          pure (ok1 && ok2 && ok3),
+      test "a lost serving begins the record again, and one that cannot is remembered until a note does" $
+        withNarInfoStore $ \store _ -> do
+          let unavailable = userError "no clock"
+          failed <- newIORef False
+          let failingOnce = do
+                again <- readIORef failed
+                writeIORef failed True
+                if again then pure (secondsIn 60) else ioError unavailable
+          begun <- Store.recordNarInfoServed store "served" failingOnce
+          sinceBegun <- Store.currentServings store
+          lost <- Store.recordNarInfoServed store "served" (ioError unavailable)
+          sinceLost <- Store.currentServings store
+          onDisk <- Store.parseServings <$> BS.readFile (Store.fsRoot store ++ "/servings")
+          lostAgain <- Store.recordNarInfoServed store "served" (ioError unavailable)
+          _ <- Store.noteServings store (pure (secondsIn 120))
+          sinceNoted <- Store.currentServings store
+          let recordAt seconds = Just (Store.Servings (secondsIn seconds) (secondsIn seconds))
+          ok1 <- assertEqual "begun again" (Left (Store.RecordBegunAgain unavailable), recordAt 60) (begun, sinceBegun)
+          ok2 <- assertEqual "broken" (Left (Store.RecordBroken unavailable unavailable), Nothing) (lost, sinceLost)
+          ok3 <- assertEqual "left on disk" (recordAt 60) onDisk
+          ok4 <- assertEqual "nothing more to lose" (Right ()) lostAgain
+          ok5 <- assertEqual "begun by the next note" (recordAt 120) sinceNoted
+          pure (ok1 && ok2 && ok3 && ok4 && ok5),
+      test "a server runs with its record noted, and without one in a store that cannot hold it" $ do
+        tmpDir <- createTestDir
+        store <- Store.newFileStore tmpDir
+        failures <- newIORef (0 :: Int)
+        let served = Store.withServingsNoted store (const (atomicModifyIORef' failures (\n -> (n + 1, ())))) (Store.currentServings store)
+        kept <- served
+        keptFailures <- readIORef failures
+        removeFile (tmpDir ++ "/servings")
+        createDirectory (tmpDir ++ "/servings")
+        unkept <- served
+        unkeptFailures <- readIORef failures
+        removeDirectoryRecursive tmpDir
+        ok1 <- assertEqual "kept" (True, 0) (isJust kept, keptFailures)
+        ok2 <- assertEqual "not kept" (Nothing, 1) (unkept, unkeptFailures)
+        pure (ok1 && ok2)
+    ]
+
+-- | A time some seconds after 'referenceTime'.
+secondsIn :: NominalDiffTime -> UTCTime
+secondsIn seconds = addUTCTime seconds referenceTime
+
+-- | Run a test on a store whose record begins at 'referenceTime', and on
+-- the file of the one narinfo it holds, @served@.
+withNarInfoStore :: (Store.FileStore -> FilePath -> IO Bool) -> IO Bool
+withNarInfoStore body = do
+  tmpDir <- createTestDir
+  store <- Store.newFileStore tmpDir
+  _ <- Store.writeNarInfo store "served" "narinfo"
+  _ <- Store.noteServings store (pure referenceTime)
+  passed <- body store (tmpDir ++ "/narinfo/served")
+  removeDirectoryRecursive tmpDir
+  pure passed
+
+-- | Records of any two times, to the picosecond a time holds.
+genServings :: Gen Store.Servings
+genServings = Store.Servings <$> genTime <*> genTime
+  where
+    genTime = UTCTime . ModifiedJulianDay <$> choose (40000, 80000) <*> (picosecondsToDiffTime <$> choose (0, 86400 * 10 ^ (12 :: Int) - 1))
+
+-- | The entries a selection keeps.
+keptEntries :: Expiry.ExpiryPlan -> [Expiry.Entry]
+keptEntries plan = Expiry.epUsed plan ++ Expiry.epNeeded plan
+
+-- | An entry last used an age before 'referenceTime'.
+entryUsed :: Text -> [Text] -> NominalDiffTime -> Expiry.Entry
+entryUsed hash references age =
+  Expiry.Entry
+    { Expiry.enHash = hash,
+      Expiry.enStorePath = "/nix/store/" <> hash <> "-entry",
+      Expiry.enReferences = Set.fromList references,
+      Expiry.enNar = hash <> ".nar",
+      Expiry.enLastUsed = addUTCTime (negate age) referenceTime
+    }
+
+-- | Entries that refer to each other and to some the store lacks, with
+-- distinct hashes, as the files of a directory have.
+genEntries :: Gen [Expiry.Entry]
+genEntries = traverse entry =<< sublistOf narNamePool
+  where
+    entry hash = entryUsed hash <$> genReferences <*> genAge
+    genReferences = choose (0, 3) >>= \n -> vectorOf n genNarName
+
 -- | Run a QuickCheck property quietly, printing its report on failure.
 checkProperty :: (Testable prop) => prop -> IO Bool
 checkProperty prop = do
@@ -4278,6 +4547,144 @@ testRemoval =
         ok3 <- assertEqual "new holder" Finished holderStanding
         pure (ok1 && ok2 && ok3)
     ]
+
+-- ---------------------------------------------------------------------------
+-- Expired entry tests
+-- ---------------------------------------------------------------------------
+
+testExpired :: IO Bool
+testExpired =
+  runGroup
+    "Expired entries"
+    [ test "a GET or HEAD of a narinfo records its use, and a GET of its NAR does not" $
+        withAuthedServer $ \cfg -> do
+          _ <- putKeptEntry cfg
+          usedAfter <- traverse (requestAfterYear cfg) [("GET", [otherHashKey <> ".narinfo"]), ("HEAD", [otherHashKey <> ".narinfo"]), ("GET", ["nar", "kept.nar"])]
+          assertEqual "recorded" [True, True, False] usedAfter,
+      test "GET /expired lists what nothing in use needs, the longest unused first, with the bytes a removal frees" $
+        withAuthedServer $ \cfg -> do
+          let entry = T.replicate 32
+              refersTo digits ni = ni {NarInfo.niReferences = [entry digit <> "-entry-1.0" | digit <- digits]}
+          statuses <-
+            sequence
+              [ putEntry cfg (refersTo ["2"] (entryNarInfo (entry "1") "used.nar" "used")) "used.nar" "used",
+                putEntry cfg (entryNarInfo (entry "2") "library.nar" "library") "library.nar" "library",
+                putEntry cfg (refersTo ["2"] (entryNarInfo (entry "3") "old.nar" "old-bytes")) "old.nar" "old-bytes",
+                -- The same bytes as the entry in use, so the same NAR.
+                WT.simpleStatus <$> putEntryNarInfo cfg (entryNarInfo (entry "4") "used.nar" "used")
+              ]
+          keepRecord cfg (pure (UTCTime (fromGregorian 2019 1 1) 0))
+          traverse_ (\(digit, day) -> setNarInfoUse cfg (entry digit) (pure (UTCTime (fromGregorian 2020 1 day) 0))) [("2", 1), ("3", 3), ("4", 2)]
+          (status, body) <- statusAndBody <$> expiredQuery cfg []
+          narInfos <- storeEntries cfg "narinfo"
+          ok1 <- assertEqual "statuses" (replicate 4 HTTP.status200) statuses
+          -- The first line is the server's time.
+          let (serverTime, report) = BS.breakSubstring "\n" body
+          ok2 <-
+            assertEqual
+              "report"
+              ( HTTP.status200,
+                BS.concat
+                  [ "\nrecorded since: 2019-01-01T00:00:00Z\n",
+                    "retention: 2160 hours\n",
+                    "expired: /nix/store/44444444444444444444444444444444-entry-1.0 (last used 2020-01-02T00:00:00Z)\n",
+                    "expired: /nix/store/33333333333333333333333333333333-entry-1.0 (last used 2020-01-03T00:00:00Z)\n",
+                    "expired: 2 paths; 1 NAR, 9 bytes\n",
+                    "kept: 1 path used within the retention, 1 path those refer to\n"
+                  ]
+              )
+              (status, report)
+          ok3 <- assertTrue "server time" ("server time: 20" `BS.isPrefixOf` serverTime)
+          ok4 <- assertEqual "narinfos" (map (T.unpack . entry) ["1", "2", "3", "4"]) narInfos
+          pure (ok1 && ok2 && ok3 && ok4),
+      test "no record of servings, or one shorter than the retention, is 409, and a shorter retention is answered" $
+        withAuthedServer $ \cfg -> do
+          _ <- putKeptEntry cfg
+          (missing, reason) <- statusAndBody <$> expiredQuery cfg []
+          keepRecord cfg (daysBeforeNow 40)
+          byDefault <- expiredQuery cfg []
+          within <- expiredQuery cfg [("retention-hours", Just "960")]
+          beyond <- expiredQuery cfg [("retention-hours", Just "962")]
+          ok1 <- assertEqual "missing" HTTP.status409 missing
+          ok2 <- assertTrue "says so" ("the store has no unbroken record" `BS.isPrefixOf` reason)
+          ok3 <- assertEqual "statuses" [HTTP.status409, HTTP.status200, HTTP.status409] (map WT.simpleStatus [byDefault, within, beyond])
+          pure (ok1 && ok2 && ok3),
+      test "a use that cannot be recorded does not keep the narinfo from the client" $
+        withAuthedServer $ \cfg -> do
+          _ <- putKeptEntry cfg
+          (_, stored) <- getResource cfg [otherHashKey <> ".narinfo"]
+          let serve req respond = Server.serveNarInfo cfg req respond otherHashKey (ioError (userError "no clock"))
+          served <- statusAndBody <$> WT.runSession (WT.srequest (WT.SRequest defaultRequest "")) serve
+          assertEqual "served" (HTTP.status200, stored) served,
+      test "a use is recorded before the narinfo is sent, so one whose client is gone counts" $
+        withAuthedServer $ \cfg -> do
+          _ <- putKeptEntry cfg
+          setNarInfoUse cfg otherHashKey (daysBeforeNow 365)
+          sent <- tryIO (Server.serveNarInfo cfg defaultRequest (const (ioError (userError "the client is gone"))) otherHashKey getCurrentTime)
+          used <- getModificationTime (narInfoFile cfg otherHashKey)
+          yesterday <- daysBeforeNow 1
+          ok1 <- assertTrue "not sent" (isLeft sent)
+          ok2 <- assertTrue "recorded" (used > yesterday)
+          pure (ok1 && ok2),
+      test "a narinfo that cannot be resolved is 409, named with its reason" $
+        withAuthedServer $ \cfg -> do
+          _ <- putKeptEntry cfg
+          _ <- Store.writeNarInfo (Server.scStore cfg) "broken" "not a narinfo\n"
+          (status, body) <- statusAndBody <$> expiredQuery cfg []
+          ok1 <- assertEqual "status" HTTP.status409 status
+          ok2 <- assertTrue "named" ("unresolved: broken.narinfo: " `BS.isPrefixOf` body)
+          pure (ok1 && ok2),
+      test "property: retention-hours reads back as that many hours from 31 days on, and less is refused" $
+        checkProperty $
+          forAll (oneof [choose (0, 2000 :: Integer), elements [743, 744]]) $ \hours ->
+            Server.parseRetention [("retention-hours", Just (TE.encodeUtf8 (T.pack (show hours))))]
+              === (if hours < 744 then Left "retention-hours must be at least 744" else Right (fromInteger hours * 3600))
+              .&&. Server.parseRetention [] === Right Expiry.defaultRetention,
+      test "GET /expired needs the write key, takes one retention-hours, and nothing answers POST" $
+        withAuthedServer $ \cfg -> do
+          unauthenticated <- serverRequest cfg "GET" ["expired"] [] ""
+          refused <- traverse (expiredQuery cfg) [[("retention-hours", Just "01")], [("retention-hours", Nothing)], [("min-age-hours", Just "1")]]
+          posted <- serverRequest cfg "POST" ["expired"] [serverAuthHeader] ""
+          ok1 <- assertEqual "without the key" HTTP.status401 (WT.simpleStatus unauthenticated)
+          ok2 <- assertEqual "queries" (replicate 3 (HTTP.status400, "the query takes one parameter, retention-hours, a whole number of hours")) (map statusAndBody refused)
+          ok3 <- assertEqual "POST" HTTP.status404 (WT.simpleStatus posted)
+          pure (ok1 && ok2 && ok3)
+    ]
+  where
+    -- Whether a request to an entry unused for a year records its use.
+    requestAfterYear cfg (method, segments) = do
+      setNarInfoUse cfg otherHashKey (daysBeforeNow 365)
+      _ <- serverRequest cfg method segments [] ""
+      used <- getModificationTime (narInfoFile cfg otherHashKey)
+      (used >) <$> daysBeforeNow 1
+    -- A record that began then and is noted now.
+    keepRecord cfg begun = do
+      servings <- Store.Servings <$> begun <*> getCurrentTime
+      BS.writeFile (Store.fsRoot (Server.scStore cfg) ++ "/servings") (Store.renderServings servings)
+
+-- | An authenticated request for the expired entries, with a query.
+expiredQuery :: Server.ServerConfig -> HTTP.Query -> IO WT.SResponse
+expiredQuery cfg query =
+  WT.runSession (WT.srequest (WT.SRequest req "")) (Server.cacheApp cfg)
+  where
+    req =
+      defaultRequest
+        { requestMethod = "GET",
+          pathInfo = ["expired"],
+          requestHeaders = [serverAuthHeader],
+          queryString = query
+        }
+
+daysBeforeNow :: Integer -> IO UTCTime
+daysBeforeNow days = addUTCTime (negate (fromInteger days * nominalDay)) <$> getCurrentTime
+
+-- | The file of a stored narinfo, whose modification time is when it was
+-- last stored or served.
+narInfoFile :: Server.ServerConfig -> Text -> FilePath
+narInfoFile cfg hash = Store.fsRoot (Server.scStore cfg) ++ "/narinfo/" ++ T.unpack hash
+
+setNarInfoUse :: Server.ServerConfig -> Text -> IO UTCTime -> IO ()
+setNarInfoUse cfg hash time = setModificationTime (narInfoFile cfg hash) =<< time
 
 -- ---------------------------------------------------------------------------
 -- Helpers

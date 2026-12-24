@@ -37,6 +37,7 @@ module NovaCache.Reclaim
     NarInfoTarget (..),
     narInfoTarget,
     narInfoNarName,
+    storedNarInfo,
     Unresolved (..),
     collectReferences,
 
@@ -112,10 +113,16 @@ data NarInfoTarget
 
 -- | Resolve a narinfo file's contents, or the error reading them.
 narInfoTarget :: Either IOException ByteString -> NarInfoTarget
-narInfoTarget contents = either Unresolvable NamesNar $ do
+narInfoTarget contents =
+  either Unresolvable NamesNar (storedNarInfo contents >>= narInfoNarName)
+
+-- | Decode and parse a narinfo file's contents, or say why they, or
+-- reading them, failed.
+storedNarInfo :: Either IOException ByteString -> Either String NarInfo
+storedNarInfo contents = do
   bytes <- first ioeGetErrorString contents
   text <- first (const "not valid UTF-8") (TE.decodeUtf8' bytes)
-  parseNarInfo text >>= narInfoNarName
+  parseNarInfo text
 
 -- | The file under @nar\/@ a narinfo names.  The URL is authoritative:
 -- upstream fetches @info->url@ as written (appended to the cache URI,

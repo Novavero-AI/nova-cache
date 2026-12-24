@@ -9,7 +9,7 @@ settings that change the answers, such as `CACHE_API_KEY`, `SIGNING_KEY_FILE`,
 
 `GET /nix-cache-info`, `GET /<hash>.narinfo` and `GET /nar/<file>` are the
 requests a Nix client reads a binary cache with. `GET /narinfo-hashes`,
-removal, reclaim and multipart upload are nova-cache's own.
+`GET /expired`, removal, reclaim and multipart upload are nova-cache's own.
 
 ## Requests
 
@@ -25,6 +25,7 @@ removal, reclaim and multipart upload are nova-cache's own.
 | `DELETE` | `/<hash>.narinfo` | write key | Remove a narinfo |
 | `GET` | `/reclaim` | write key | List what `POST /reclaim` would remove |
 | `POST` | `/reclaim` | write key | Remove unreferenced NARs and abandoned uploads |
+| `GET` | `/expired` | write key | List the entries nothing has asked for in a while |
 | `POST` | `/nar/<file>/uploads` | write key | Begin a multipart upload of a NAR |
 | `PUT` | `/nar/<file>/uploads/<id>/<n>` | write key | Upload part `n` of it |
 | `POST` | `/nar/<file>/uploads/<id>` | write key | Complete it |
@@ -81,9 +82,9 @@ rename. `DELETE /<hash>.narinfo` and `POST /reclaim` hold it alone: each waits
 for those holds to end, and a narinfo upload or a rename into `nar/` waits for
 it. So a narinfo is never stored naming a NAR that a reclaim removes. A reclaim
 reads every narinfo while it holds the store, so on a store with many entries
-it holds uploads up for as long as that read takes. `GET /reclaim` holds the
-store as a narinfo upload does while it reads, so a removal waits for it. One
-server serves a store directory.
+it holds uploads up for as long as that read takes. `GET /reclaim` and
+`GET /expired` hold the store as a narinfo upload does while they read, so a
+removal waits for them. One server serves a store directory.
 
 ## Reading
 
@@ -222,6 +223,75 @@ and `reclaimed:` in place of `eligible:`, counting what was removed.
 
 A NAR uploaded during a reclaim is kept. A narinfo that arrives for a NAR the
 reclaim removed is refused with `400`, as one for a NAR never uploaded is.
+
+## Expired entries
+
+`GET /expired` lists the entries that have expired, and removes nothing. An
+entry is used when its narinfo is stored or served. It has expired when it
+was last used longer ago than the retention and an hour, and no entry used
+since refers to it, directly or through others. The request takes one optional
+query parameter, `retention-hours`: a whole number of hours, in decimal with
+no sign and no leading zero, at least `744` (31 days), and `2160` (90 days) by
+default. Any other query is refused with `400`.
+
+An entry can expire while machines still have its path:
+
+- A machine that has a path does not ask for it. A release that nobody fetches
+  again expires, unless an entry in use refers to it. No entry can be marked as
+  one to keep.
+- A push that finds an entry stored and skips it, without requesting its
+  narinfo, does not use it.
+- A Nix client goes on using a narinfo it was served, for 30 days by default,
+  and a proxy can answer for the server for hours. The least retention covers
+  both.
+- A request for the NAR alone is not a use, so a client whose
+  `narinfo-cache-positive-ttl` is longer than the default, or a mirror that
+  keeps narinfos, is not seen.
+- What a path missing from the store refers to is unknown, so an entry that
+  only such a path needs expires.
+
+The list is a snapshot. An entry on it can be requested, or referred to by a
+new entry, as soon as it is made.
+
+The store records a use as the modification time of the narinfo's file, to
+within an hour. The server notes that it does so every ten minutes, in the
+file `servings` at the store's root. The record begins when the server first
+runs on the store. It begins again when a use cannot be recorded, when the
+clock goes back, and after more than an hour without a note, as when the server
+is stopped or the disk is full for that long, or an older backup is put back.
+It does not show what another server serves without noting it, such as an older
+version on the same store or a server with a copy of the store.
+
+The store's files must belong to the server's user, since on Linux and macOS
+only a file's owner can set its time. After putting a narinfo file in the store
+by hand, remove `servings`. A server that embeds `cacheApp` keeps the record by
+running in `withServingsNoted`, from `NovaCache.Store`.
+
+| Status | Meaning |
+| --- | --- |
+| `200` | The report |
+| `400` | The query is not one `retention-hours` as above |
+| `401` | The write key is missing or wrong |
+| `409` | A narinfo cannot be read or parsed, its `URL` is not `nar/<file>` or one of its `References` is not a base name; or the store has no unbroken record of uses, or one shorter than the retention; or no entry was used within the retention |
+| `500` | The store could not be scanned |
+
+The `409` body has a line for each narinfo at fault, or says which of the
+other causes it is.
+
+The report is `text/plain` with `Cache-Control: no-store`:
+
+```text
+server time: <time>
+recorded since: <time>
+retention: <n> hours
+expired: <store path> (last used <time>)
+expired: <n> paths; <n> NARs, <n> bytes
+kept: <n> paths used within the retention, <n> paths those refer to
+```
+
+An `expired` line comes once for each entry, the longest unused first. Times
+are in UTC. The NARs counted are those that only expired entries name. A count
+of one is written in the singular.
 
 ## Multipart upload
 

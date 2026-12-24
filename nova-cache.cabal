@@ -41,6 +41,7 @@ library
   exposed-modules:
     NovaCache.Base32
     NovaCache.Base64
+    NovaCache.Expiry
     NovaCache.Hash
     NovaCache.NAR
     NovaCache.NAR.Stream

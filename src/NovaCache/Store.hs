@@ -6,7 +6,27 @@
 -- \<root\>\/narinfo\/\<hash\>              -- narinfo files by store path hash
 -- \<root\>\/nar\/\<filename\>              -- compressed NAR files
 -- \<root\>\/uploads\/\<id\>-\<filename\>\/\<n\>  -- parts of a multipart upload in progress
+-- \<root\>\/servings                      -- the record of servings, a t'Servings'
 -- @
+--
+-- A narinfo file's modification time is when the narinfo was last stored
+-- or served ('recordNarInfoServed'), to within 'useResolution'.  That
+-- says something only while every serving is recorded, so the server
+-- notes in @servings@, every few minutes, that it records them
+-- ('withServingsNoted').  A note that follows the last by more than
+-- 'longestGap', or comes before it, begins the record again: meanwhile
+-- the store was not served or was served without a record, or it is a
+-- copy put back, or the clock moved.  The times are the file's contents,
+-- so copying the store changes neither.
+--
+-- A server that records nothing goes unseen beside one that notes, for
+-- however long it serves the same store or a copy of it.  So does what
+-- passes within 'longestGap': such a server run alone for less than that;
+-- a clock wrong and right again between two notes; and a serving that
+-- could be neither recorded nor made to begin the record again, once the
+-- server restarts.  A narinfo file put in place by hand keeps the time it
+-- carries, so @servings@ is to be removed after that, which begins the
+-- record at the next note.
 --
 -- A multipart upload is completed by a rename from its directory under
 -- @uploads\/@ into @nar\/@, so the two share a filesystem, as they do
@@ -51,6 +71,20 @@ module NovaCache.Store
     NarFile (..),
     listNarFiles,
 
+    -- * Record of servings
+    Servings (..),
+    longestGap,
+    unbrokenAt,
+    continueServings,
+    renderServings,
+    parseServings,
+    withServingsNoted,
+    noteServings,
+    currentServings,
+    useResolution,
+    ServingLost (..),
+    recordNarInfoServed,
+
     -- * Multipart uploads
     UploadId,
     parseUploadId,
@@ -77,15 +111,17 @@ module NovaCache.Store
   )
 where
 
+import Control.Concurrent (MVar, forkIO, killThread, modifyMVar, newMVar, swapMVar, threadDelay, withMVar)
 import Control.Concurrent.STM (TVar, atomically, check, modifyTVar', newTVarIO, readTVar, writeTVar)
-import Control.Exception (IOException, bracket_, catch, onException, try, tryJust)
-import Control.Monad (foldM, guard, join, mfilter)
+import Control.Exception (IOException, bracket, bracket_, catch, onException, try, tryJust)
+import Control.Monad (foldM, forever, guard, join, mfilter, unless, when)
 import Crypto.Random (getRandomBytes)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
+import Data.Either (fromRight)
 import Data.List (isPrefixOf)
 import Data.Maybe (catMaybes, fromMaybe)
 import qualified Data.Set as Set
@@ -93,7 +129,9 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Read as TR
-import Data.Time.Clock (UTCTime)
+import Data.Time.Calendar (fromGregorian)
+import Data.Time.Clock (NominalDiffTime, UTCTime (..), diffUTCTime, getCurrentTime)
+import Data.Time.Format.ISO8601 (iso8601ParseM, iso8601Show)
 import NovaCache.SafeName (hasTrailingDotOrSpace, isReservedDeviceName)
 import System.Directory
   ( createDirectory,
@@ -106,6 +144,7 @@ import System.Directory
     removeDirectoryRecursive,
     removeFile,
     renameFile,
+    setModificationTime,
   )
 import System.FilePath (takeDirectory, (</>))
 import System.IO (Handle, IOMode (ReadMode), hClose, openBinaryTempFile, withBinaryFile)
@@ -116,8 +155,9 @@ import System.IO.Error (isDoesNotExistError)
 -- ---------------------------------------------------------------------------
 
 -- | A filesystem-backed cache store: its root directory, what
--- @nix-cache-info@ reports, and the gate that orders its additions
--- against its removals.  'newFileStore' makes one.
+-- @nix-cache-info@ reports, the gate that orders its additions against
+-- its removals, and whether its record of servings holds.
+-- 'newFileStore' makes one.
 data FileStore = FileStore
   { -- | The directory that holds @narinfo\/@, @nar\/@ and @uploads\/@.
     fsRoot :: !FilePath,
@@ -125,7 +165,10 @@ data FileStore = FileStore
     fsStoreDir :: !Text,
     -- | The priority @nix-cache-info@ reports; Nix prefers a lower one.
     fsPriority :: !Int,
-    fsGate :: !(TVar GateState)
+    fsGate :: !(TVar GateState),
+    -- | Held while @servings@ is read or written, so no note undoes
+    -- another.
+    fsRecord :: !(MVar RecordState)
   }
 
 -- ---------------------------------------------------------------------------
@@ -153,6 +196,10 @@ defaultStoreDir = "/nix/store"
 -- | Subdirectory for multipart uploads in progress.
 uploadsSubdir :: String
 uploadsSubdir = "uploads"
+
+-- | File in the store root that holds the record of servings.
+servingsName :: String
+servingsName = "servings"
 
 -- | Prefix for temporary files used during atomic writes.
 tempFilePrefix :: String
@@ -182,12 +229,14 @@ newFileStore root = do
   createDirectoryIfMissing True (root </> narSubdir)
   createDirectoryIfMissing True (root </> uploadsSubdir)
   gate <- newTVarIO GateState {gsHolders = 0, gsRemoval = NoRemoval}
+  record <- newMVar RecordHeld
   pure
     FileStore
       { fsRoot = root,
         fsStoreDir = defaultStoreDir,
         fsPriority = defaultPriority,
-        fsGate = gate
+        fsGate = gate,
+        fsRecord = record
       }
 
 -- ---------------------------------------------------------------------------
@@ -450,6 +499,171 @@ listNarFiles fs = catMaybes <$> (traverse describe =<< listDirectory dir)
                     }
               )
           else pure Nothing
+
+-- ---------------------------------------------------------------------------
+-- Record of servings
+-- ---------------------------------------------------------------------------
+
+-- | The record of servings: the time from which every serving is
+-- recorded, and the time that was last noted.
+data Servings = Servings
+  { svSince :: !UTCTime,
+    svNoted :: !UTCTime
+  }
+  deriving (Eq, Show)
+
+-- | Whether the record on disk is the one to go by.
+data RecordState
+  = RecordHeld
+  | -- | A serving was lost and the record has not begun again since.
+    RecordWrong
+
+-- | The longest a record goes without a note and still holds: one hour.
+-- A restart passes well within it, and so do a few failed notes.
+longestGap :: NominalDiffTime
+longestGap = 3600
+
+-- | The pause between two notes: ten minutes.
+noteIntervalMicroseconds :: Int
+noteIntervalMicroseconds = 10 * 60 * 1000000
+
+-- | Whether a record holds at a time: it was last noted within
+-- 'longestGap' before it.
+unbrokenAt :: UTCTime -> Servings -> Bool
+unbrokenAt now servings = gap >= 0 && gap <= longestGap
+  where
+    gap = diffUTCTime now (svNoted servings)
+
+-- | The record noted now: the one held, or one that begins now when none
+-- is held or it does not hold ('unbrokenAt').
+continueServings :: Maybe Servings -> UTCTime -> Servings
+continueServings held now = case mfilter (unbrokenAt now) held of
+  Just servings -> servings {svNoted = now}
+  Nothing -> Servings {svSince = now, svNoted = now}
+
+-- | Keys of the record's two lines.
+sinceKey, notedKey :: Text
+sinceKey = "Since: "
+notedKey = "Noted: "
+
+-- | A record as @servings@ holds it: a line to each time, in ISO 8601.
+renderServings :: Servings -> ByteString
+renderServings servings =
+  TE.encodeUtf8 (T.unlines [sinceKey <> shown (svSince servings), notedKey <> shown (svNoted servings)])
+  where
+    shown = T.pack . iso8601Show
+
+-- | Read what 'renderServings' writes, and nothing else.
+parseServings :: ByteString -> Maybe Servings
+parseServings bytes = case T.lines <$> TE.decodeUtf8' bytes of
+  Right [since, noted] -> Servings <$> timeAfter sinceKey since <*> timeAfter notedKey noted
+  _ -> Nothing
+  where
+    timeAfter key line = iso8601ParseM . T.unpack =<< T.stripPrefix key line
+
+servingsPath :: FileStore -> FilePath
+servingsPath fs = fsRoot fs </> servingsName
+
+-- | The record on disk, or 'Nothing' when there is none or it is damaged.
+readServings :: FileStore -> IO (Maybe Servings)
+readServings fs = (parseServings =<<) <$> ifPresent (BS.readFile (servingsPath fs))
+
+-- | Write the record whole.  The servings are kept as modification times,
+-- and a file system can accept one and not keep it, so the new file is
+-- given one first, and a record is written only where it holds.
+writeServings :: FileStore -> Servings -> IO ()
+writeServings fs servings = atomicWriteFile (fsRoot fs) (renderServings servings) $ \tmpPath -> do
+  setModificationTime tmpPath triedTime
+  kept <- getModificationTime tmpPath
+  unless (kept == triedTime) $
+    ioError (userError "the file system does not keep the modification time a file is given")
+  renameFile tmpPath (servingsPath fs)
+
+-- | The time 'writeServings' tries: long past, so it is not the one the
+-- new file has already, and a whole even second, which the coarsest file
+-- system holds exactly.
+triedTime :: UTCTime
+triedTime = UTCTime (fromGregorian 2000 1 1) 0
+
+-- | Note that every serving up to now is recorded, or begin the record
+-- now ('continueServings', and after a lost serving).  A note that fails
+-- leaves the record as it was, to be noted within 'longestGap' or begin
+-- again.
+noteServings :: FileStore -> IO UTCTime -> IO (Either IOException ())
+noteServings fs clock = modifyMVar (fsRecord fs) $ \state -> do
+  noted <- tryIO (writeServings fs =<< next state)
+  pure (either (const state) (const RecordHeld) noted, noted)
+  where
+    next RecordHeld = continueServings <$> readServings fs <*> clock
+    next RecordWrong = continueServings Nothing <$> clock
+
+-- | Run a server of the store with its record of servings noted: once
+-- before it starts, then every ten minutes from a thread that ends with
+-- it.  A note that fails goes to @onFailure@ and the server runs on,
+-- without a record once 'longestGap' has passed; so it does if
+-- @onFailure@ throws, which ends the thread.
+--
+-- The thread runs masked, as 'bracket' starts it, so it is ended between
+-- two notes and never during one.
+withServingsNoted :: FileStore -> (IOException -> IO ()) -> IO a -> IO a
+withServingsNoted fs onFailure serve = do
+  note
+  bracket (forkIO (forever (threadDelay noteIntervalMicroseconds >> note))) killThread (const serve)
+  where
+    note = either onFailure pure =<< noteServings fs getCurrentTime
+
+-- | The record as last noted, or 'Nothing' when there is none, it cannot
+-- be read, or it is known to be wrong.  Whether it still holds is for the
+-- reader to ask ('unbrokenAt').
+currentServings :: FileStore -> IO (Maybe Servings)
+currentServings fs = withMVar (fsRecord fs) trusted
+  where
+    trusted RecordHeld = fromRight Nothing <$> tryIO (readServings fs)
+    trusted RecordWrong = pure Nothing
+
+-- | How far behind a narinfo's last serving its modification time can be:
+-- one hour.  A narinfo served again within it is not written to, which
+-- spares a busy cache a write for each request.
+useResolution :: NominalDiffTime
+useResolution = 3600
+
+-- | A serving that could not be recorded, for this reason, and what that
+-- did to the record.
+data ServingLost
+  = -- | The record begins again now.
+    RecordBegunAgain !IOException
+  | -- | The record could not be written either, for the second reason, so
+    -- what is on disk is wrong.  The store remembers that and trusts no
+    -- record until a note begins one, but a server that restarts within
+    -- 'longestGap' of the last note takes the one on disk for unbroken.
+    RecordBroken !IOException !IOException
+  deriving (Eq, Show)
+
+-- | Record that a narinfo is served now, as its file's modification time.
+-- A time in the future stays, so a clock that went back never makes a
+-- narinfo look older.
+--
+-- A narinfo that is not stored, as one removed since it was read is not,
+-- needs no record.  Neither does a serving lost while the record is wrong
+-- already, since the record begins after it.
+recordNarInfoServed :: FileStore -> Text -> IO UTCTime -> IO (Either ServingLost ())
+recordNarInfoServed fs hashKey clock = case sanitizePath hashKey of
+  Nothing -> pure (Right ())
+  Just safe -> do
+    recorded <- tryIO (recordUse (fsRoot fs </> narinfoSubdir </> safe))
+    case recorded of
+      Left err | not (isDoesNotExistError err) -> lost err
+      _ -> pure (Right ())
+  where
+    recordUse path = do
+      now <- clock
+      lastUsed <- getModificationTime path
+      when (diffUTCTime now lastUsed >= useResolution) (setModificationTime path now)
+    lost err = do
+      before <- swapMVar (fsRecord fs) RecordWrong
+      case before of
+        RecordWrong -> pure (Right ())
+        RecordHeld -> Left . either (RecordBroken err) (const (RecordBegunAgain err)) <$> noteServings fs clock
 
 -- ---------------------------------------------------------------------------
 -- Multipart uploads
