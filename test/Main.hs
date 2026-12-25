@@ -1233,6 +1233,19 @@ testStream =
           pure (endA, endB)
         removeDirectoryRecursive dir
         assertEqual "stable end" ("", "") ends,
+      -- The second pull opens the file, and GHC refuses a writer while the
+      -- process holds a reader open, which shows that the file is held as
+      -- the other walk reads it.
+      test "a walk reads a file that another walk of the process holds open" $
+        withWalkTree $ \root -> do
+          let file = root ++ "/file"
+          BS.writeFile file "contents"
+          NAR.withNarSourceOpts walkOptions file $ \pull -> do
+            _ <- pull
+            _ <- pull
+            held <- isLeft <$> (try (BS.appendFile file "") :: IO (Either IOException ()))
+            entry <- try (NAR.serialiseFromPathOpts walkOptions file) :: IO (Either NAR.NarWalkError NAR.NarEntry)
+            assertEqual "the file held, the other walk" (True, Right (NAR.NarRegular False "contents")) (held, entry),
       -- The pull that opens a file reads its size, so a file cut to
       -- nothing after that pull leaves the next read short, and the
       -- empty chunk after that failure would read as the clean end of
