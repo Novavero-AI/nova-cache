@@ -18,7 +18,7 @@
     <a href="https://novavero.ai/" class="back">&larr; Novavero</a>
     <h1>cache.novavero.ai</h1>
 
-    <p>A Nix binary cache. On every push to its main branch, CI publishes to it what <a href="https://github.com/Novavero-AI/nova-pkgs">nova-pkgs</a>, a package set for Windows, builds with <a href="https://novavero.ai/docs/nova-nix/">nova-nix</a>: GNU Hello with everything its build needs, and the toolchain the set builds from a 1,623-byte seed, with the source archives they come from. A build that names the cache downloads what the cache holds instead of building it.</p>
+    <p>A Nix binary cache. On every push to its main branch, CI publishes to it what <a href="https://github.com/Novavero-AI/nova-pkgs">nova-pkgs</a>, a package set for Windows, builds with <a href="https://novavero.ai/docs/nova-nix/">nova-nix</a>: every package of the set, the toolchain it builds from a 1,623-byte seed, its Rust toolchain, and the source archives they come from. A build that names the cache downloads what the cache holds instead of building it.</p>
 
     <h2>Use it</h2>
     <p>In <code>nix.conf</code>, or in <code>NIX_CONFIG</code>:</p>
@@ -32,7 +32,7 @@ extra-trusted-public-keys = cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2G
     <p>The Nix binary cache protocol over HTTPS, for the store directory <code>/nix/store</code>: <code>/nix-cache-info</code>, <code>/&lt;hash&gt;.narinfo</code> and <code>/nar/&lt;file&gt;</code>.</p>
 
     <h2>Software</h2>
-    <p>The server is <a href="https://novavero.ai/docs/nova-cache/">nova-cache</a>, the Nix binary cache protocol in Haskell. <a href="https://novavero.ai/blog/native-windows-builds-in-nova-nix">Native Windows builds in nova-nix</a> describes the builds it serves.</p>
+    <p>The server is <a href="https://novavero.ai/docs/nova-cache/">nova-cache</a>, the Nix binary cache protocol in Haskell. <a href="https://novavero.ai/docs/nova-pkgs/bootstrap">Bootstrap</a> describes how the toolchain it serves is built.</p>
 
     <h2>Recipes</h2>
     <p>The recipes, the stdenv and the build support that build what the cache serves are in the <a href="https://github.com/Novavero-AI/nova-pkgs">nova-pkgs repository</a>.</p>
