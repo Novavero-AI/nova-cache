@@ -10,7 +10,7 @@ request the server answers is in [the HTTP API](../reference/http-api.md).
 - nova-nix, installed as
   [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme)
   describes.
-- A clone of nova-cache, with GHC 9.14.1 and cabal to build the server from
+- A clone of nova-cache, with GHC 9.14.2 and cabal to build the server from
   it. The server is an executable behind the `server` flag.
 - A host that the machines that push to the cache and substitute from it can
   reach. The server speaks HTTP only, and every write sends the write key, so
