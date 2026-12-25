@@ -83,17 +83,23 @@ import qualified System.Info
 import System.OsPath (OsPath, decodeFS, encodeFS, (</>))
 import qualified System.OsPath as OP
 #ifdef mingw32_HOST_OS
+import Control.Exception (mask_, onException)
 import Data.Bits ((.|.))
 import Data.List (isPrefixOf)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Foreign.C.Error (throwErrnoIfMinus1)
+import Foreign.Ptr (ptrToIntPtr)
+import GHC.IO.Device (IODeviceType (RegularFile))
+import GHC.IO.Handle.FD (fdToHandle')
 import GHC.IO.SubSystem (IoSubSystem (..), ioSubSystem)
 import System.Directory.OsPath (doesDirectoryExist, executable, getPermissions, getSymbolicLinkTarget, listDirectory, pathIsSymbolicLink)
-import System.IO (Handle, hClose, hFileSize)
+import System.IO (Handle, IOMode (ReadMode), hClose, hFileSize)
 import System.IO.Error (annotateIOError, ioeSetFileName)
+import System.Posix.Internals (c_close, o_BINARY, o_RDONLY)
 import System.Win32.File (closeHandle, createFile_NoRetry, fILE_ATTRIBUTE_NORMAL, fILE_FLAG_OVERLAPPED, fILE_SHARE_READ, fILE_SHARE_WRITE, gENERIC_READ, oPEN_EXISTING)
 import System.Win32.Info (getFullPathName)
-import System.Win32.Types (hANDLEToHandle)
+import System.Win32.Types (HANDLE, hANDLEToHandle, _open_osfhandle)
 #else
 import Control.Monad (when)
 import qualified Data.ByteString.Char8 as BS8
@@ -803,15 +809,30 @@ openWalkedFile (WalkEntry path) = do
   -- A Windows 'OsPath' is UTF-16, so decoding it is exact.
   shownPath <- decodeFS path
   target <- fileNamespacePath shownPath
-  bracketOnError
-    (createFile_NoRetry target gENERIC_READ (fILE_SHARE_READ .|. fILE_SHARE_WRITE) Nothing oPEN_EXISTING attributes Nothing)
-    closeHandle
-    hANDLEToHandle
+  -- Interrupts are masked until the file has one owner that closes it.
+  mask_ $
+    createFile_NoRetry target gENERIC_READ (fILE_SHARE_READ .|. fILE_SHARE_WRITE) Nothing oPEN_EXISTING attributes Nothing
+      >>= readingHandle shownPath
   where
     -- The native I/O manager adopts only a handle opened for overlapped I/O.
     attributes = case ioSubSystem of
       IoPOSIX -> fILE_ATTRIBUTE_NORMAL
       IoNative -> fILE_ATTRIBUTE_NORMAL .|. fILE_FLAG_OVERLAPPED
+
+-- | A file opened for reading as a 'Handle', which owns it from then on; a
+-- failure closes it.  GHC lets a process hold a file open for writing once
+-- and with no reader beside it, and takes a descriptor it adopts on Windows
+-- for one that writes, since it cannot ask which it is.  So the descriptor
+-- is adopted as a reader's, and two walks in one process can read a file at
+-- the same time.
+readingHandle :: FilePath -> HANDLE -> IO Handle
+readingHandle path file = case ioSubSystem of
+  IoNative -> hANDLEToHandle file `onException` closeHandle file
+  IoPOSIX -> do
+    fd <-
+      throwErrnoIfMinus1 "_open_osfhandle" (_open_osfhandle (fromIntegral (ptrToIntPtr file)) (o_RDONLY .|. o_BINARY))
+        `onException` closeHandle file
+    fdToHandle' fd (Just RegularFile) False path ReadMode True `onException` c_close fd
 
 -- | The Win32 file-namespace spelling of a path (@\\\\?\\@), which
 -- CreateFileW takes past MAX_PATH, as @base@ spells every path it opens.
