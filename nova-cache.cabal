@@ -23,7 +23,7 @@ bug-reports:        https://github.com/Novavero-AI/nova-cache/issues
 category:           Nix, Distribution
 stability:          experimental
 build-type:         Simple
-tested-with:        GHC == 9.14.1
+tested-with:        GHC == 9.14.2
 extra-doc-files:
     CHANGELOG.md
     NOTICE

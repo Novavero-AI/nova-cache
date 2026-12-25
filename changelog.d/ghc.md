@@ -1,0 +1,1 @@
+- **`nova-cache-server` is built with GHC 9.14.2, which nova-cache is tested with.** It fixes several mistakes of GHC 9.14.1 in the code it compiles, some of which can crash a program.

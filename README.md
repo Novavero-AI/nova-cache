@@ -134,7 +134,7 @@ extra-trusted-public-keys = cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2G
 
 ## Building from source
 
-Tested with GHC 9.14.1. CI uses the latest cabal-install release.
+Tested with GHC 9.14.2. CI uses the latest cabal-install release.
 
 ```bash
 cabal update
