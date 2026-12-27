@@ -959,11 +959,10 @@ data StagedUpload = StagedUpload
 
 -- | Every staged upload: the directories under @uploads\/@ named
 -- @\<id\>-\<file\>@ for an upload id and a NAR's name.  A store with no
--- @uploads\/@ directory, as a server older than multipart uploads leaves
--- one, holds none.  An upload in progress renames its temp files and a
--- completion removes its directory, so a file or directory that
--- vanishes while it is read is activity, skipped rather than failing
--- the listing.
+-- @uploads\/@ directory holds none.  An upload in progress renames its
+-- temp files and a completion removes its directory, so a file or
+-- directory that vanishes while it is read is activity, skipped rather
+-- than failing the listing.
 listStagedUploads :: FileStore -> IO [StagedUpload]
 listStagedUploads fs = do
   entries <- fromMaybe [] <$> ifPresent (listDirectory dir)

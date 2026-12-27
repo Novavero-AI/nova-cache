@@ -1,8 +1,6 @@
 cabal-version:      3.4
 -- 3.4 so a bare name in build-depends always means the external
--- package: the xz sublibrary must depend on the xz package, and under
--- 3.0 an in-package component name shadowed its external namesake
--- (the hazard the zstandard library's name dodges, documented there).
+-- package: the xz sublibrary depends on the xz package.
 name:               nova-cache
 version:            0.15.1.0
 synopsis:           Nix binary cache protocol: NAR, narinfo, signing and a WAI server
@@ -152,9 +150,6 @@ library bzip2
     , bzip2-clib          >= 1.0.8 && < 1.1
 
 -- The bounded zstd codec, the same solver-visible opt-in as xz.
--- Named zstandard, not zstd: an in-package component name shadows the
--- like-named external package in every build-depends of this package,
--- so a sublibrary called zstd could never depend on the zstd binding.
 -- Consumers substituting from zstd caches (or pushing compressed)
 -- depend on nova-cache:zstandard; the zstd package bundles libzstd's
 -- C sources, so nobody else builds them.

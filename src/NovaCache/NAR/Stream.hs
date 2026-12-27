@@ -1,8 +1,6 @@
 -- | Incremental NAR parsing: a pure, chunk-fed event machine.
 --
--- "NovaCache.NAR" parses a NAR held whole in memory; consumers realize
--- entire archives to walk them, and nova-nix's substituter documents
--- the resident-set spike that costs on large paths.  This module parses
+-- "NovaCache.NAR" parses a NAR held whole in memory.  This module parses
 -- the same grammar incrementally: feed chunks as they arrive - from a
 -- download, a decompressor - and act on events as they complete.
 -- Regular-file contents pass through as slices of the fed chunks, so

@@ -44,8 +44,7 @@
 -- calls against a bracketed context, unlike lzma's lazy-ST driver
 -- under 'NovaCache.Xz'.
 --
--- This module lives in the public @nova-cache:zstandard@ sublibrary
--- (a component named @zstd@ would shadow the @zstd@ dependency), the
+-- This module lives in the public @nova-cache:zstandard@ sublibrary, the
 -- same solver-visible opt-in as @nova-cache:xz@: the @zstd@ package
 -- bundles libzstd's C sources (no system library on any platform),
 -- and consumers that do not need the codec never build them.

@@ -106,9 +106,7 @@ validateNarHash :: NarInfo -> ByteString -> Either ValidationError ()
 validateNarHash ni narBytes =
   -- Compare DECODED hash bytes, not re-formatted strings.  Only the
   -- canonical sha256:<nix-base32> spelling parses - deliberately strict,
-  -- since the fingerprint signs the NarHash TEXT verbatim; accepting other
-  -- encodings on the read side arrives with the foreign-cache substitution
-  -- feature that needs them.
+  -- since the fingerprint signs the NarHash TEXT verbatim.
   case parseNixHash (niNarHash ni) of
     Left err -> Left (InvalidNarHash (niNarHash ni) err)
     Right declared
