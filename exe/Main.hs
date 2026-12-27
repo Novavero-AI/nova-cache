@@ -34,10 +34,8 @@ import System.Posix.Signals (Handler (CatchOnce), installHandler, sigTERM)
 defaultPort :: Int
 defaultPort = 5000
 
--- | Default bind host.  @*@ binds every interface - the server's
--- historical behavior, kept as the default so existing deployments do
--- not silently rebind; a deployment opts into loopback itself via
--- @--host@ or @HOST@.
+-- | Default bind host.  @*@ binds every interface; @--host@ or @HOST@
+-- names one.
 defaultBindHost :: String
 defaultBindHost = "*"
 
