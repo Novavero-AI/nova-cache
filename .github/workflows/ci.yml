@@ -396,6 +396,18 @@ jobs:
           cabal build --flag server --ghc-options="-Wall -Werror"
           cp "$(cabal list-bin --flag server nova-cache-server)" /tmp/nova-cache-server
 
+      # timeout ends a server that starts all the same, with status 124.
+      - name: An argument the server does not know starts no server
+        env:
+          CACHE_API_KEY: not-used
+        run: |
+          status=0
+          timeout 10 /tmp/nova-cache-server --store "$RUNNER_TEMP/refused" reclaim-nars 2> "$RUNNER_TEMP/refusal" || status=$?
+          cat "$RUNNER_TEMP/refusal"
+          [ "$status" = 1 ]
+          grep -q '^usage: nova-cache-server ' "$RUNNER_TEMP/refusal"
+          [ ! -e "$RUNNER_TEMP/refused" ]
+
       # The smoke test starts deploy/Caddyfile under Caddy at the pinned
       # version.  Pinned version and checksum, as the deploy pins
       # cloudflared: the run must not take whatever a release serves on a

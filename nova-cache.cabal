@@ -177,6 +177,7 @@ executable nova-cache-server
     buildable: False
 
   main-is:          Main.hs
+  other-modules:    ServerArguments
   hs-source-dirs:   exe
   default-language:  Haskell2010
   default-extensions:
@@ -201,10 +202,13 @@ executable nova-cache-server
   if !os(windows)
     build-depends: unix  >= 2.8 && < 2.9
 
+-- The server's argument parser is compiled into the suite from exe: the
+-- library does not export it.
 test-suite nova-cache-test
   type:             exitcode-stdio-1.0
   main-is:          Main.hs
-  hs-source-dirs:   test
+  other-modules:    ServerArguments
+  hs-source-dirs:   test, exe
   default-language: Haskell2010
   default-extensions:
     OverloadedStrings

@@ -17,6 +17,7 @@ import Network.Wai.Middleware.RequestLogger (logStdout)
 import NovaCache.Server (ServerConfig (..), cacheApp, defaultRootResponse, htmlRootResponse, onExceptionResponse)
 import NovaCache.Signing (SecretKey, normalizeKeyText, parseSecretKey, renderPublicKey, toPublicKey)
 import NovaCache.Store (newFileStore, withServingsNoted)
+import ServerArguments (Arguments (..), parseArguments, usage)
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (exitFailure)
 import System.IO (BufferMode (LineBuffering), hPutStrLn, hSetBuffering, stderr, stdout)
@@ -42,10 +43,6 @@ defaultBindHost = "*"
 -- | Default store directory.
 defaultStoreRoot :: FilePath
 defaultStoreRoot = "./nix-cache"
-
--- | The flag naming the HTML file @GET \/@ serves.
-rootPageFlag :: String
-rootPageFlag = "--root-page"
 
 -- | Environment variable for the server port.
 portEnvVar :: String
@@ -79,35 +76,20 @@ requestLogEnvVar = "LOG_REQUESTS"
 shutdownGraceSeconds :: Int
 shutdownGraceSeconds = 30
 
--- | A subcommand this executable does not have: the server reclaims
--- NARs itself, through @GET \/reclaim@ and @POST \/reclaim@.  Named so
--- that running it stops with a pointer to those requests rather than
--- reaching 'serve', which ignores arguments it does not know and would
--- start a second server over the store.
-reclaimNarsCommand :: String
-reclaimNarsCommand = "reclaim-nars"
-
 -- ---------------------------------------------------------------------------
 -- Main
 -- ---------------------------------------------------------------------------
 
 main :: IO ()
-main = do
-  args <- getArgs
-  case args of
-    command : _
-      | command == reclaimNarsCommand -> do
-          hPutStrLn stderr $
-            "FATAL: "
-              ++ reclaimNarsCommand
-              ++ " is not a subcommand: the server removes unreferenced NARs itself."
-              ++ " With the write key, GET /reclaim lists them and POST /reclaim removes them;"
-              ++ " see docs/reference/http-api.md."
-          exitFailure
-    _ -> serve args
+main = getArgs >>= either refuse serve . parseArguments
+  where
+    refuse reason = do
+      hPutStrLn stderr ("FATAL: " ++ reason)
+      hPutStrLn stderr usage
+      exitFailure
 
 -- | Run the cache server.
-serve :: [String] -> IO ()
+serve :: Arguments -> IO ()
 serve args = do
   -- Under systemd, stdout is a pipe to the journal, which GHC buffers by
   -- block.  The request logger flushes after each line it writes, so
@@ -121,18 +103,10 @@ serve args = do
   sigKeyPath <- lookupEnv signingKeyEnvVar
   logRequestsEnv <- lookupEnv requestLogEnvVar
 
-  -- Order-independent flag parsing: take the value following a flag wherever it
-  -- appears, so e.g. `--allow-open-writes --port 8080` still honours --port.
-  let argValue flag = case dropWhile (/= flag) args of
-        (_ : v : _) -> Just v
-        _ -> Nothing
-      port = case argValue "--port" >>= readMaybe of
-        Just p -> p
-        Nothing -> maybe defaultPort (fromMaybe defaultPort . readMaybe) portEnv
-      bindHost = fromMaybe defaultBindHost (argValue "--host" <|> hostEnv)
-      storeRoot = fromMaybe (fromMaybe defaultStoreRoot storeEnv) (argValue "--store")
-      allowOpenWrites = "--allow-open-writes" `elem` args
-      rootPage = argValue rootPageFlag
+  let port = fromMaybe defaultPort (argPort args <|> (portEnv >>= readMaybe))
+      bindHost = fromMaybe defaultBindHost (argHost args <|> hostEnv)
+      storeRoot = fromMaybe defaultStoreRoot (argStore args <|> storeEnv)
+      rootPage = argRootPage args
 
   store <- newFileStore storeRoot
   apiKey <- loadApiKey apiKeyEnv
@@ -161,7 +135,7 @@ serve args = do
 
   case apiKey of
     Nothing
-      | not allowOpenWrites -> do
+      | not (argAllowOpenWrites args) -> do
           hPutStrLn stderr $
             "FATAL: "
               ++ apiKeyEnvVar
@@ -204,7 +178,7 @@ stopOnTerminate stopAccepting =
 -- Root response
 -- ---------------------------------------------------------------------------
 
--- | The response for @GET \/@: the HTML file 'rootPageFlag' names, read
+-- | The response for @GET \/@: the HTML file 'argRootPage' names, read
 -- once at startup, or the library's line of plain text without one.  A
 -- file that cannot be read stops the server at startup.
 loadRootResponse :: Maybe FilePath -> IO (IO Response)
