@@ -8,9 +8,6 @@ on:
   workflow_call:
   workflow_dispatch:
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 # Drop the default GITHUB_TOKEN to read-only; nothing here writes via it.
 permissions:
   contents: read
@@ -89,14 +86,11 @@ jobs:
       # fail CI on untouched code when upstream ships one.  Upgrades
       # bump this and the local binary together.
       #
-      # Built from Hackage, not fetched prebuilt: run-ormolu@v21
-      # downloads binaries from mrkkrp/ormolu, and that repository
-      # vanished from GitHub on 2026-08-20, taking every prebuilt
-      # ormolu with it (the action then misreports the 404 as
-      # "unformatted files").  The Hackage build depends on nothing but
-      # the package index; the cached binary makes warm runs seconds.
-      # Undo into the action if prebuilt assets return to a stable home
-      # a released run-ormolu points at.
+      # Built from Hackage, not fetched prebuilt by run-ormolu, whose
+      # prebuilt binaries are not there to download: the build depends on
+      # nothing but the package index, and the cached binary makes a run
+      # seconds.  Use the action instead once a release of it downloads
+      # binaries from a repository that is there.
       - name: Cache formatter binary
         id: formatter-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
