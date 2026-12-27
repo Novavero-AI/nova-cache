@@ -4,9 +4,6 @@ on:
   push:
     tags: ['v*']
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 # Drop the default GITHUB_TOKEN to read-only; the Hackage upload uses its own
 # token (HACKAGE_TOKEN), not GITHUB_TOKEN.
 permissions:
@@ -50,11 +47,17 @@ jobs:
               ;;
           esac
 
-      - name: Set version from tag
+      # The tree that is uploaded is the tree the tag names, unchanged.
+      - name: Verify the cabal file has this release's version
         run: |
-          TAG_VERSION=${GITHUB_REF#refs/tags/v}
-          sed -i "s/^version:.*/version:            $TAG_VERSION/" nova-cache.cabal
-          echo "Set version to $TAG_VERSION"
+          VERSION=${GITHUB_REF#refs/tags/v}
+          DECLARED=$(sed -n 's/^version: *//p' nova-cache.cabal)
+          if [ "$DECLARED" != "$VERSION" ]; then
+            echo "nova-cache.cabal has version '${DECLARED}'; expected '${VERSION}'"
+            exit 1
+          fi
+          echo "nova-cache.cabal version: ${DECLARED}"
+
       - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         with:
           ghc-version: '9.14.2'
@@ -142,8 +145,8 @@ jobs:
       - name: Upload documentation to Hackage
         run: |
           VERSION=${GITHUB_REF#refs/tags/v}
-          # Not --fail: on rejection Hackage's response body names the
-          # offending entry, and losing it cost two blind retries once.
+          # Not --fail, which drops the response body: when Hackage refuses
+          # the upload, the body names the offending entry.
           STATUS=$(curl -X PUT --silent --show-error --output /tmp/docs-response.txt --write-out "%{http_code}" \
             --header "Authorization: X-ApiKey ${HACKAGE_TOKEN}" \
             --header "Content-Type: application/x-tar" \

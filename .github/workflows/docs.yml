@@ -1,16 +1,16 @@
 name: Docs
 
-# Re-upload documentation for an already-published release.  The publish
-# workflow uploads docs for new releases; this exists for versions that
-# shipped before it did (0.8.0.0), or if a doc upload ever needs redoing.
-# Hackage's own doc builder runs an older GHC than the base floor admits,
-# so maintainer-built docs are the only docs these releases get.
+# Upload the documentation of a published release again.  The publish
+# workflow uploads it with the release; this one is for a release whose
+# documentation is missing on Hackage or has to be replaced.  Hackage's own
+# doc builder runs an older GHC than the base floor admits, so the
+# documentation uploaded here is the only one a release gets.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to upload documentation for (e.g. v0.8.0.0)
+        description: Release tag to upload documentation for (vA.B.C.D)
         required: true
 
 permissions:
@@ -29,14 +29,6 @@ jobs:
         with:
           ref: ${{ inputs.tag }}
 
-      # Same tag-is-the-version rule as the publish workflow, for tags
-      # whose tree predates the in-repo version bump.
-      - name: Set version from tag
-        run: |
-          TAG_VERSION="${{ inputs.tag }}"
-          TAG_VERSION=${TAG_VERSION#v}
-          sed -i "s/^version:.*/version:            $TAG_VERSION/" nova-cache.cabal
-
       - uses: haskell-actions/setup@9f3ac506801e8cf9661c4418b85eac599d33e426 # v2.13.1
         with:
           ghc-version: '9.14.2'
@@ -46,10 +38,9 @@ jobs:
         run: |
           VERSION="${{ inputs.tag }}"
           VERSION=${VERSION#v}
-          # v0.8.0.0 gated NovaCache.Xz behind a manual xz flag inside the
-          # main library; 0.9.0.0 moved it to the nova-cache:xz sublibrary
-          # and deleted the flag.  cabal rejects flags the package does not
-          # declare, so turn it on only where the tag's cabal defines it.
+          # Where the tag's cabal file has a manual xz flag, NovaCache.Xz is
+          # in the main library and only with the flag on.  cabal rejects a
+          # flag the package does not declare, so it is on only there.
           HADDOCK_FLAGS=""
           if grep -q '^flag xz' nova-cache.cabal; then
             HADDOCK_FLAGS="--flags=xz"
@@ -61,8 +52,8 @@ jobs:
           # and source pages move to the root of the one release tree
           # (re-tarred as ustar - Hackage's tar reader 400s GNU-format
           # headers).  Collisions fail loudly rather than overwrite.
-          # Driven by what the tag's tree actually built: pre-0.9.0.0
-          # trees have no l/ directory, so an unmatched glob must skip
+          # Driven by what the tag's tree actually built: a tree without
+          # sublibraries has no l/ directory, so an unmatched glob must skip
           # (under -e the bare loop body would kill the job).  Undo the
           # graft when haskell/cabal#9577 lands (one tarball spanning
           # every library).
@@ -99,10 +90,8 @@ jobs:
           tar --format=ustar -czf "dist-newstyle/nova-cache-${VERSION}-docs.tar.gz" -C "$(dirname "$MAIN")" "nova-cache-${VERSION}-docs"
           # Every grafted module page must survive into the tarball at
           # the root - the graft can copy from a shifted cabal layout,
-          # and the tarball is all Hackage ever serves.  A hardcoded
-          # module list would break on tags that predate a sublibrary,
-          # which is this workflow's whole audience; pre-sublibrary tags
-          # graft nothing and verify nothing.
+          # and the tarball is all Hackage ever serves.  The pages come from
+          # the graft and not from a list, since a tag may lack a sublibrary.
           LISTING=$(tar -tzf "dist-newstyle/nova-cache-${VERSION}-docs.tar.gz")
           for BASE in $GRAFTED_PAGES; do
             echo "$LISTING" | grep -q "^nova-cache-${VERSION}-docs/${BASE}$" \
@@ -115,8 +104,8 @@ jobs:
         run: |
           VERSION="${{ inputs.tag }}"
           VERSION=${VERSION#v}
-          # Not --fail: on rejection Hackage's response body names the
-          # offending entry, and losing it cost two blind retries once.
+          # Not --fail, which drops the response body: when Hackage refuses
+          # the upload, the body names the offending entry.
           STATUS=$(curl -X PUT --silent --show-error --output /tmp/docs-response.txt --write-out "%{http_code}" \
             --header "Authorization: X-ApiKey ${HACKAGE_TOKEN}" \
             --header "Content-Type: application/x-tar" \
