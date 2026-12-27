@@ -17,7 +17,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Either (isLeft, isRight)
 import Data.Foldable (toList, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (isPrefixOf, isSuffixOf, sort, (\\))
+import Data.List (isPrefixOf, isSuffixOf, permutations, sort, (\\))
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
@@ -47,6 +47,7 @@ import qualified NovaCache.Signing as Signing
 import qualified NovaCache.Store as Store
 import qualified NovaCache.StorePath as StorePath
 import qualified NovaCache.Validate as Validate
+import ServerArguments (Arguments (..), parseArguments)
 import System.Directory (Permissions, createDirectory, createDirectoryIfMissing, createDirectoryLink, createFileLink, doesDirectoryExist, emptyPermissions, getModificationTime, getPermissions, getTemporaryDirectory, listDirectory, readable, removeDirectoryRecursive, removeFile, searchable, setModificationTime, setOwnerExecutable, setOwnerReadable, setOwnerSearchable, setPermissions)
 import System.Exit (exitFailure, exitSuccess)
 import System.FilePath ((</>))
@@ -183,7 +184,8 @@ main = do
       testStoredNarCheck,
       testMultipartUpload,
       testRemoval,
-      testExpired
+      testExpired,
+      testServerArguments
     ]
 
 -- ---------------------------------------------------------------------------
@@ -4698,6 +4700,34 @@ narInfoFile cfg hash = Store.fsRoot (Server.scStore cfg) ++ "/narinfo/" ++ T.unp
 
 setNarInfoUse :: Server.ServerConfig -> Text -> IO UTCTime -> IO ()
 setNarInfoUse cfg hash time = setModificationTime (narInfoFile cfg hash) =<< time
+
+-- ---------------------------------------------------------------------------
+-- Server argument tests
+-- ---------------------------------------------------------------------------
+
+testServerArguments :: IO Bool
+testServerArguments =
+  runGroup
+    "Server arguments"
+    [ test "a command line without arguments names no setting" $
+        assertEqual "none" (Right (Arguments Nothing Nothing Nothing Nothing False)) (parseArguments []),
+      test "every flag is read, in any order" $
+        let flags = [["--port", "8080"], ["--host", "127.0.0.1"], ["--store", "store"], ["--root-page", "index.html"], ["--allow-open-writes"]]
+            named = Arguments (Just 8080) (Just "127.0.0.1") (Just "store") (Just "index.html") True
+         in and <$> for (concat <$> permutations flags) (\args -> assertEqual (unwords args) (Right named) (parseArguments args)),
+      test "the first of a repeated flag counts" $
+        assertEqual "the port" (Right (Just 1)) (argPort <$> parseArguments ["--port", "1", "--port", "2"]),
+      test "any other argument is refused" $
+        let refusals =
+              [ (["reclaim-nars"], "unknown argument: reclaim-nars"),
+                (["--prot", "8080"], "unknown argument: --prot"),
+                (["--port=8080"], "unknown argument: --port=8080"),
+                (["--port", "8080", "extra"], "unknown argument: extra"),
+                (["--allow-open-writes", "--store"], "--store needs a value"),
+                (["--port", "http"], "the port is not a number: http")
+              ]
+         in and <$> for refusals (\(args, reason) -> assertEqual (unwords args) (Left reason) (parseArguments args))
+    ]
 
 -- ---------------------------------------------------------------------------
 -- Helpers
