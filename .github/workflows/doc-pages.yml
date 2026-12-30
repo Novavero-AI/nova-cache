@@ -45,8 +45,9 @@ jobs:
         with:
           persist-credentials: false
 
+      # The installer asks before it installs, and nobody can answer here.
       - name: Install nova-nix as a reader does
-        run: curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
+        run: curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh -s -- --yes
 
       - uses: Novavero-AI/nova-nix/.github/actions/docs-page@46fae538104a15f8b2bc1d6e93bbddb5556548b7 # main, 2026-12-11
         with:
