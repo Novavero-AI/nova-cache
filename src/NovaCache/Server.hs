@@ -81,7 +81,6 @@ module NovaCache.Server
     NarClaim (..),
     StoredNar (..),
     NarRefusal (..),
-    narUrlFileName,
     narClaim,
     judgeStoredNar,
     renderNarRefusal,
@@ -146,6 +145,7 @@ import NovaCache.Reclaim
     UploadPlan (..),
     defaultMinimumAge,
     listReclaimable,
+    narInfoNarName,
     reclaim,
   )
 import NovaCache.Signing (SecretKey, sign)
@@ -942,7 +942,8 @@ data StoredNar = StoredNar
 
 -- | Why a narinfo is refused over the NAR its URL names.
 data NarRefusal
-  = -- | The URL names no file this cache serves under @nar\/@.
+  = -- | The URL is not one 'narInfoNarName' resolves to a file under
+    -- @nar\/@.
     NarUrlNotServed !Text
   | -- | No FileSize, so a short NAR could not be told from a whole one.
     NarFileSizeUndeclared
@@ -959,31 +960,20 @@ data NarRefusal
     NarHashMismatch !Text !NixHash !NixHash
   deriving (Eq, Show)
 
--- | The file under @nar\/@ a GET for a narinfo's URL is routed to.
--- Upstream requests a relative URL at the cache URI joined by a slash,
--- and Warp cuts the request target at its first @?@ and splits and percent-decodes the path with
--- 'HTTP.decodePathSegments' into 'pathInfo', which is what
--- 'HTTP.decodePath' does to the same bytes.  An absolute URL is fetched
--- from its own host, and resolves here to segments no route matches.
-narUrlFileName :: Text -> Maybe Text
-narUrlFileName url = narRoute (fst (HTTP.decodePath ("/" <> TE.encodeUtf8 url)))
-
 -- | Read what a narinfo declares about its NAR.  A writer that omits
 -- FileSize or FileHash is refused rather than half-checked: upstream's
 -- @nix copy@ and nova-nix's push both always
 -- send them, and the signature this cache adds does not cover them, so
--- they are the only record of which file the narinfo describes.
+-- they are the only record of which file the narinfo describes.  The file
+-- is the one 'narInfoNarName' resolves the URL to, as a reclaim does, so no
+-- accepted narinfo blocks one.
 narClaim :: NarInfo -> Either NarRefusal NarClaim
 narClaim ni = do
-  fileName <- maybe (Left (NarUrlNotServed (niUrl ni))) Right (narUrlFileName (niUrl ni) >>= storable)
+  fileName <- first (const (NarUrlNotServed (niUrl ni))) (narInfoNarName ni)
   fileSize <- maybe (Left NarFileSizeUndeclared) Right (niFileSize ni)
   declaredHash <- maybe (Left NarFileHashUndeclared) Right (niFileHash ni)
   fileHash <- first (NarFileHashInvalid declaredHash) (parseNixHash declaredHash)
   pure NarClaim {ncFileName = fileName, ncFileSize = fileSize, ncFileHash = fileHash}
-  where
-    -- The router percent-decodes leniently, but every name the store
-    -- admits is ASCII, so bytes that are not UTF-8 never name a file.
-    storable name = name <$ sanitizePath name
 
 -- | Accept the stored NAR only when it is the file the narinfo declares:
 -- present, FileSize bytes long, and hashing to FileHash.

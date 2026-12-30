@@ -129,10 +129,10 @@ storedNarInfo contents = do
 -- or verbatim when absolute) and never rebuilds a name from FileHash
 -- and Compression, so the compression suffix is whatever the URL
 -- carries.  Only the spelling writers produce resolves, @nar\/\<name\>@
--- with a name 'sanitizePath' admits.  Any other URL (absolute, with a
--- percent-escape, a dot segment or a query) might still reach a file
--- here through the server's routing, so it is unresolvable rather than
--- read as naming nothing.
+-- with a name 'sanitizePath' admits, and an upload is refused any other.
+-- A stored URL of another spelling (absolute, with a percent-escape, a dot
+-- segment or a query) might still reach a file here through the server's
+-- routing, so it is unresolvable rather than read as naming nothing.
 narInfoNarName :: NarInfo -> Either String Text
 narInfoNarName ni = case T.stripPrefix narUrlPrefix (niUrl ni) of
   -- A copy, so the reference set holds the name and not the whole
