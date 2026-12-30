@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Start nova-cache.service on this machine as the deploy installs it, and
-# check what the unit's sandbox could break: that the server starts, notes
-# its record of servings in the store, reads its signing key and the root
-# page the unit names, accepts an authenticated write and refuses another,
-# that a store another user owned becomes the service's, and that the server
-# answers on loopback alone.  It then stops the unit during a download, which
-# must finish.  Behind a Caddy running deploy/Caddyfile, it checks that a GET
-# and a PUT made while the unit is stopped are held and answered once it
-# starts, that a download in progress when Caddy reloads finishes, and that
-# restarting the unit under a download, as the deploy does, refuses the unit's
-# port at once, answers a GET and a PUT made meanwhile, and ends the stop
-# without systemd killing the server.
+# check what the unit's sandbox could break: that the server starts, notes its
+# record of servings in the store, reads its signing key and the root page the
+# unit names, accepts an authenticated write and refuses another, that a store
+# another user owned becomes the service's, and that the server answers on
+# loopback alone.  It then stops the unit during a download, which must
+# finish, and checks that an upload cut off part way was not stored.  Behind a
+# Caddy running deploy/Caddyfile, it checks that a GET and a PUT made while
+# the unit is stopped are held and answered once it starts, that a download in
+# progress when Caddy reloads finishes, and that restarting the unit under a
+# download, as the deploy does, refuses the unit's port at once, answers a GET
+# and a PUT made meanwhile, and ends the stop without systemd killing the
+# server.
 #
 # The keys are made here and stand in for the host's.  The machine is a
 # throwaway: the script installs into /usr/local/bin, /etc and /var/lib and
@@ -36,6 +37,9 @@ readonly BODY='smoke test'
 # NARs the requests made while the server is stopped or restarting write.
 readonly STOPPED_PUT_NAR=3${NAR#0}
 readonly RESTART_PUT_NAR=4${NAR#0}
+# The NARs of two uploads of no declared length, one whole and one cut off.
+readonly CHUNKED_NAR=5${NAR#0}
+readonly CUT_NAR=6${NAR#0}
 # A NAR far larger than the sockets' buffers, so that a download held to
 # DOWNLOAD_RATE is still being sent when the server is stopped.
 readonly LARGE_NAR=2${NAR#0}
@@ -105,6 +109,15 @@ port_closed() {
   local status=0
   curl --silent --output /dev/null --max-time 2 "$base/" || status=$?
   [ "$status" = 7 ]
+}
+
+# Upload a NAR with no declared length, given its body in chunked framing as
+# printf's %b reads it, and close the connection without reading the answer.
+put_chunked() {
+  exec 3<> "/dev/tcp/127.0.0.1/$PORT"
+  printf 'PUT /nar/%s HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nTransfer-Encoding: chunked\r\n\r\n%b' \
+    "$1" "$WRITE_KEY" "$2" >&3
+  exec 3>&-
 }
 
 service_active() {
@@ -212,6 +225,12 @@ if curl --silent --max-time 3 --output /dev/null "http://$address:$PORT/nix-cach
 fi
 pass "the server does not answer on $address"
 
+# Two uploads whose client goes away once it has sent them, the second inside
+# a chunk that says it holds 255 bytes (ff).  The server accepts both before
+# the upload below, so it has ended both when the stop after that returns.
+put_chunked "$CHUNKED_NAR" "$(printf '%x' "${#BODY}")\r\n$BODY\r\n0\r\n\r\n"
+put_chunked "$CUT_NAR" "ff\r\n$BODY"
+
 # The server finishes the requests it is serving when it is stopped.
 head -c $((LARGE_MIB * 1024 * 1024)) /dev/urandom > "$work/large"
 code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
@@ -224,6 +243,12 @@ finish_download "a download in progress when the server was stopped did not fini
 sudo systemctl start nova-cache.service
 wait_for_server || fail "the server does not answer after it was started again"
 pass "a download in progress when the server is stopped finishes"
+
+[ "$(curl --fail --silent --show-error "$base/nar/$CHUNKED_NAR")" = "$BODY" ] ||
+  fail "a whole upload of no declared length does not read back"
+code=$(curl --silent --output /dev/null --write-out '%{http_code}' "$base/nar/$CUT_NAR")
+[ "$code" = 404 ] || fail "an upload that was cut off reads back with $code"
+pass "an upload that is cut off is not stored"
 
 # Behind Caddy, a request made while the server is stopped waits for it,
 # whatever its method.

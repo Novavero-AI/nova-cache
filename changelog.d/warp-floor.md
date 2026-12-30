@@ -1,0 +1,1 @@
+- **The server needs warp 3.4.17 or newer.** With 3.4.16, a chunked upload that was cut off could be stored as if it were whole, and one sent under a transfer coding warp does not read was stored as an empty file.

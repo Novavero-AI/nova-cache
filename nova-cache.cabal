@@ -194,8 +194,11 @@ executable nova-cache-server
     -- A stop that finishes the requests in flight needs 3.4.16: from
     -- 3.4.13 a graceful shutdown does not wait on idle keep-alive
     -- connections, and 3.4.16 counts a connection from its accept, so a
-    -- connection accepted as the stop begins is served.
-    , warp                >= 3.4.16 && < 3.5
+    -- connection accepted as the stop begins is served.  From 3.4.17 a
+    -- chunked upload that is cut off throws rather than ending as a whole
+    -- one does, so it is not stored, and a transfer coding warp cannot read
+    -- is refused rather than read as an empty body.
+    , warp                >= 3.4.17 && < 3.5
 
   -- A stop arrives as SIGTERM, which the unix package's signal handlers
   -- take; Windows has no SIGTERM and no unix package.
