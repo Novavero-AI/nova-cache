@@ -12,7 +12,6 @@ import Data.ByteArray (convert)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base64 as B64
-import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Lazy as BL
 import Data.Either (isLeft, isRight)
 import Data.Foldable (toList, traverse_)
@@ -3471,6 +3470,16 @@ testServer =
             "PUT and GET statuses"
             (replicate 2 (HTTP.status400, HTTP.status404))
             [(WT.simpleStatus put, got) | (put, got) <- answers],
+      test "a narinfo whose URL a reclaim cannot resolve is 400, so it blocks none" $
+        withAuthedServer $ \cfg -> do
+          let spelled url = validServerNarInfo {NarInfo.niUrl = url}
+          (queried, _) <- putNarThenNarInfo cfg serverNarBytes (spelled ("nar/" <> serverNarName <> "?v=1"))
+          escaped <- putServerNarInfo cfg (spelled "nar/test%2Enar")
+          _ <- putKeptEntry cfg
+          reclaimed <- reclaimQuery cfg "POST" []
+          ok1 <- assertEqual "uploads" [HTTP.status400, HTTP.status400] (map WT.simpleStatus [queried, escaped])
+          ok2 <- assertEqual "reclaim" HTTP.status200 (WT.simpleStatus reclaimed)
+          pure (ok1 && ok2),
       test "PUT narinfo over its NAR is 200 and stores it" $
         withAuthedServer $ \cfg -> do
           (putResp, getStatus) <- putNarThenNarInfo cfg serverNarBytes validServerNarInfo
@@ -3617,26 +3626,7 @@ testStoredNarCheck :: IO Bool
 testStoredNarCheck =
   runGroup
     "Stored NAR check"
-    [ test "a narinfo URL resolves to the file its GET is routed to" $
-        let cases =
-              [ ("nar/1w1fff338fvdw53sqgamddn1b2xgds473pv6y13gizdbqjv4i5p3.nar.zst", Just "1w1fff338fvdw53sqgamddn1b2xgds473pv6y13gizdbqjv4i5p3.nar.zst"),
-                ("nar/a%2Bb.nar", Just "a+b.nar"),
-                ("nar/x.nar?v=1", Just "x.nar"),
-                ("/nar/x.nar", Nothing),
-                ("https://cache.example/nar/x.nar", Nothing),
-                ("nar/../x.nar", Nothing),
-                ("nar/a/x.nar", Nothing),
-                ("x.nar", Nothing)
-              ]
-         in assertEqual
-              "mismatches"
-              []
-              [(url, expected, actual) | (url, expected) <- cases, let actual = Server.narUrlFileName url, actual /= expected],
-      test "property: a NAR's request path, as a narinfo URL, resolves to its name" $
-        checkProperty $
-          forAll (T.pack <$> arbitrary) $ \name ->
-            Server.narUrlFileName (relativeRequestPath ["nar", name]) === Just name,
-      test "property: a nar/<name> URL claims that name, FileSize and FileHash" $
+    [ test "property: a nar/<name> URL claims that name, FileSize and FileHash" $
         checkProperty $
           forAll genClaim $ \claim ->
             Server.narClaim (claimingNarInfo claim) === Right claim,
@@ -3683,16 +3673,22 @@ testStoredNarCheck =
             Server.judgeStoredNar claim Nothing === Left (Server.NarNotStored (Server.ncFileName claim))
     ]
 
--- | URLs that name nothing under @nar\/@ a store could hold: an empty
--- name, an upload's temp-file name, and a Windows device.
+-- | URLs that claim nothing: no name the store could hold (empty, an
+-- upload's temp file, a Windows device), or a spelling other than
+-- @nar\/\<name\>@, which a reclaim does not resolve.
 unservedUrls :: [Text]
-unservedUrls = ["nar/", "nar/.nova123-4.tmp", "nar/nul"]
-
--- | The request path a client forms for segments, relative to the cache
--- root and percent-encoded as http-types encodes a path.
-relativeRequestPath :: [Text] -> Text
-relativeRequestPath =
-  TE.decodeLatin1 . BL.toStrict . Builder.toLazyByteString . HTTP.encodePathSegmentsRelative
+unservedUrls =
+  [ "nar/",
+    "nar/.nova123-4.tmp",
+    "nar/nul",
+    "nar/a%2Bb.nar",
+    "nar/x.nar?v=1",
+    "/nar/x.nar",
+    "https://cache.example/nar/x.nar",
+    "nar/../x.nar",
+    "nar/a/x.nar",
+    "x.nar"
+  ]
 
 -- | 'validServerNarInfo' declaring a claim's name, FileSize and FileHash.
 claimingNarInfo :: Server.NarClaim -> NarInfo.NarInfo
