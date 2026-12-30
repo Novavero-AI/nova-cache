@@ -29,8 +29,9 @@ import NovaCache.StorePath (defaultStoreDir, parseAbsoluteStorePath, parseStoreP
 data ValidationError
   = -- | FileSize field is negative.
     NegativeFileSize !Integer
-  | -- | NarSize field is negative.
-    NegativeNarSize !Integer
+  | -- | NarSize field is zero or negative.  No archive is empty, and Nix
+    -- reads a narinfo declaring zero as corrupt.
+    NonPositiveNarSize !Integer
   | -- | StorePath field does not parse. (raw value, parse error)
     InvalidStorePath !Text !String
   | -- | FileHash field does not parse. (raw value, parse error)
@@ -39,6 +40,9 @@ data ValidationError
     InvalidNarHash !Text !String
   | -- | A reference does not parse as a store path basename. (raw value, parse error)
     InvalidReference !Text !String
+  | -- | Deriver is neither a store path basename nor @unknown-deriver@.
+    -- (raw value, parse error)
+    InvalidDeriver !Text !String
   | -- | Computed NAR hash differs from declared. (expected, actual)
     NarHashMismatch !Text !Text
   | -- | Computed file hash differs from declared. (expected, actual)
@@ -55,18 +59,24 @@ data ValidationError
 -- NarInfo field validation
 -- ---------------------------------------------------------------------------
 
--- | Validate narinfo field semantics: sizes non-negative, store path parses,
--- hash fields parse, references parse. Collects all errors (not short-circuit).
+-- | The Deriver Nix writes, and reads as none, for a path whose deriver is
+-- not known.
+unknownDeriver :: Text
+unknownDeriver = "unknown-deriver"
+
+-- | Validate narinfo field semantics: NarSize above zero, FileSize not
+-- negative, store path parses, hash fields parse, references and deriver
+-- parse. Collects all errors (not short-circuit).
 -- Returns the 't:NarInfo' unchanged on success for composition.
 validateNarInfo :: NarInfo -> Either [ValidationError] NarInfo
 validateNarInfo ni =
-  case concat [sizeErrors, drvErrors, storePathErrors, fileHashErrors, narHashErrors, refErrors] of
+  case concat [sizeErrors, drvErrors, storePathErrors, fileHashErrors, narHashErrors, refErrors, deriverErrors] of
     [] -> Right ni
     errs -> Left errs
   where
     sizeErrors =
       [NegativeFileSize declared | Just declared <- [niFileSize ni], declared < 0]
-        ++ [NegativeNarSize (niNarSize ni) | niNarSize ni < 0]
+        ++ [NonPositiveNarSize (niNarSize ni) | niNarSize ni <= 0]
 
     drvErrors =
       [DerivationStorePath (niStorePath ni) | ".drv" `T.isSuffixOf` niStorePath ni]
@@ -95,6 +105,13 @@ validateNarInfo ni =
     checkRef ref = case parseStorePathBaseName ref of
       Left err -> [InvalidReference ref err]
       Right _ -> []
+
+    deriverErrors =
+      [ InvalidDeriver deriver err
+      | Just deriver <- [niDeriver ni],
+        deriver /= unknownDeriver,
+        Left err <- [parseStorePathBaseName deriver]
+      ]
 
 -- ---------------------------------------------------------------------------
 -- Content hash validation

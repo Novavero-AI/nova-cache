@@ -3037,12 +3037,21 @@ testValidate =
               "negative filesize"
               (Left [Validate.NegativeFileSize (-1)])
               (Validate.validateNarInfo ni),
-      test "validateNarInfo negative NarSize" $
-        let ni = mkValidNarInfo {NarInfo.niNarSize = -1}
-         in assertEqual
-              "negative narsize"
-              (Left [Validate.NegativeNarSize (-1)])
-              (Validate.validateNarInfo ni),
+      test "validateNarInfo NarSize of zero or less" $ do
+        let refusal size = Validate.validateNarInfo mkValidNarInfo {NarInfo.niNarSize = size}
+        ok1 <- assertEqual "zero" (Left [Validate.NonPositiveNarSize 0]) (refusal 0)
+        ok2 <- assertEqual "negative" (Left [Validate.NonPositiveNarSize (-1)]) (refusal (-1))
+        pure (ok1 && ok2),
+      test "validateNarInfo Deriver is a base name or unknown-deriver" $ do
+        let judged deriver = Validate.validateNarInfo mkValidNarInfo {NarInfo.niDeriver = Just deriver}
+            refused deriver = case judged deriver of
+              Left [Validate.InvalidDeriver raw _] -> raw == deriver
+              _ -> False
+            accepted = [T.replicate 32 "c" <> "-hello-1.0.drv", "unknown-deriver"]
+            unacceptable = ["", "hello.drv", "/nix/store/" <> T.replicate 32 "c" <> "-hello-1.0.drv"]
+        ok1 <- assertEqual "accepted" [] [deriver | deriver <- accepted, isLeft (judged deriver)]
+        ok2 <- assertEqual "not refused" [] (filter (not . refused) unacceptable)
+        pure (ok1 && ok2),
       test "validateNarInfo derivation StorePath rejected" $
         let drvPath = "/nix/store/abc12345678901234567890123456789-foo.drv"
             ni = mkValidNarInfo {NarInfo.niStorePath = drvPath}
@@ -3451,6 +3460,17 @@ testServer =
           ok2 <- assertEqual "body" expected (strictBody putResp)
           ok3 <- assertEqual "GET status" HTTP.status404 getStatus
           pure (ok1 && ok2 && ok3),
+      test "PUT narinfo that Nix reads as corrupt is 400 and stores nothing" $
+        withAuthedServer $ \cfg -> do
+          let unreadable =
+                [ validServerNarInfo {NarInfo.niNarSize = 0},
+                  validServerNarInfo {NarInfo.niDeriver = Just "hello.drv"}
+                ]
+          answers <- traverse (putNarThenNarInfo cfg serverNarBytes) unreadable
+          assertEqual
+            "PUT and GET statuses"
+            (replicate 2 (HTTP.status400, HTTP.status404))
+            [(WT.simpleStatus put, got) | (put, got) <- answers],
       test "PUT narinfo over its NAR is 200 and stores it" $
         withAuthedServer $ \cfg -> do
           (putResp, getStatus) <- putNarThenNarInfo cfg serverNarBytes validServerNarInfo
