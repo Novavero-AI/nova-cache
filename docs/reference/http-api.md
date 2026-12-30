@@ -40,10 +40,10 @@ requests a Nix client reads a binary cache with. `GET /narinfo-hashes`,
 first `-` of its base name. `<file>` is a NAR's file name. `<id>` is an
 upload's id: 32 lowercase hexadecimal digits.
 
-`<hash>` and `<file>` are each one path segment of ASCII letters, digits, `.`,
-`_`, `+` and `-` that does not start or end with `.` and is not a Windows
-reserved device name such as `nul`. The store holds no other name. A write that
-names one is refused with `400`, and a read of one is answered `404`.
+`<hash>` and `<file>` are each one path segment of at most 255 ASCII letters,
+digits, `.`, `_`, `+` and `-` that does not start or end with `.` and is not a
+Windows reserved device name such as `nul`. The store holds no other name. A
+write that names one is refused with `400`, and a read of one is answered `404`.
 
 ### Authentication
 
@@ -117,6 +117,7 @@ Priority: 50
 | --- | --- |
 | `200` | The narinfo, as `text/x-nix-narinfo`. `Cache-Control: public, max-age=3600, must-revalidate` |
 | `404` | No such entry |
+| `500` | The narinfo could not be read |
 
 ### `GET /nar/<file>`
 
