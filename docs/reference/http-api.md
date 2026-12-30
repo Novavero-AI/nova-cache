@@ -134,8 +134,10 @@ The body is a narinfo of at most 4 MiB. The server stores it only if:
 - it is UTF-8 and parses as a narinfo;
 - `StorePath` is `/nix/store/<hash>-<name>`, is not a derivation, and carries
   the `<hash>` the request names;
-- `NarHash` and `FileHash` parse as hashes, `NarSize` and `FileSize` are not
-  negative, and each of `References` is a base name `<hash>-<name>`;
+- `NarHash` and `FileHash` parse as hashes, `NarSize` is above zero and
+  `FileSize` is not negative;
+- each of `References` is a base name `<hash>-<name>`, and `Deriver`, if
+  present, is one too or is `unknown-deriver`;
 - `URL` is `nar/<file>`, and `FileSize` and `FileHash` are present;
 - `nar/<file>` is stored, is `FileSize` bytes long and hashes to `FileHash`.
 
