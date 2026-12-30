@@ -2268,6 +2268,22 @@ testFileStore =
         result <- Store.readNarInfo store "nonexistent"
         removeDirectoryRecursive tmpDir
         assertEqual "not found" Nothing result,
+      test "a read that fails is an error, not an absent file" $ do
+        tmpDir <- createTestDir
+        store <- Store.newFileStore tmpDir
+        createDirectory (tmpDir ++ "/narinfo/blocked")
+        createDirectory (tmpDir ++ "/nar/blocked.nar")
+        narInfo <- tryIO (Store.readNarInfo store "blocked")
+        nar <- tryIO (Store.readNar store "blocked.nar")
+        removeDirectoryRecursive tmpDir
+        ok1 <- assertTrue "narinfo" (isLeft narInfo)
+        ok2 <- assertTrue "NAR" (isLeft nar)
+        pure (ok1 && ok2),
+      test "sanitizePath rejects a name longer than a filesystem holds" $ do
+        let longest = T.replicate 255 "a"
+        ok1 <- assertEqual "255 characters" (Just (T.unpack longest)) (Store.sanitizePath longest)
+        ok2 <- assertEqual "256 characters" Nothing (Store.sanitizePath (longest <> "a"))
+        pure (ok1 && ok2),
       test "cacheInfo defaults" $ do
         tmpDir <- createTestDir
         store <- Store.newFileStore tmpDir
@@ -3361,6 +3377,22 @@ testServer =
           ok1 <- assertEqual "status" HTTP.status200 (WT.simpleStatus resp)
           ok2 <- assertTrue "StoreDir line" (BS.isInfixOf "StoreDir: /nix/store" (strictBody resp))
           pure (ok1 && ok2),
+      test "a narinfo that cannot be read is not answered as absent" $
+        withServer Nothing Nothing $ \cfg -> do
+          createDirectory (Store.fsRoot (Server.scStore cfg) ++ "/narinfo/" ++ T.unpack validNarInfoHashKey)
+          answered <- tryIO (serverRequest cfg "GET" [validNarInfoHashKey <> ".narinfo"] [] "")
+          assertTrue "the handler fails, which the server answers with 500" (isLeft answered),
+      test "a name longer than a filesystem holds is absent, and a write of one is refused" $
+        withAuthedServer $ \cfg -> do
+          let long = T.replicate 300 "a"
+          narInfo <- serverRequest cfg "GET" [long <> ".narinfo"] [] ""
+          nar <- serverRequest cfg "GET" ["nar", long] [] ""
+          put <- serverRequest cfg "PUT" ["nar", long] [serverAuthHeader] "bytes"
+          removed <- serverRequest cfg "DELETE" [long <> ".narinfo"] [serverAuthHeader] ""
+          assertEqual
+            "statuses"
+            [HTTP.status404, HTTP.status404, HTTP.status400, HTTP.status400]
+            (map WT.simpleStatus [narInfo, nar, put, removed]),
       test "unknown route is 404" $
         withServer Nothing Nothing $ \cfg -> do
           resp <- serverRequest cfg "GET" ["no", "such", "route"] [] ""

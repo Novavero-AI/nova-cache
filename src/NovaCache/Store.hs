@@ -308,13 +308,14 @@ renameIntoNars fs from to = withoutRemoval fs (renameFile from to)
 -- NarInfo operations
 -- ---------------------------------------------------------------------------
 
--- | Read a narinfo by its store path hash. Returns 'Nothing' if absent.
---
--- Returns 'Nothing' for path components containing traversal sequences.
+-- | Read a narinfo by its store path hash: 'Nothing' when none is stored,
+-- as under a name 'sanitizePath' refuses.  Any other failure to read is
+-- thrown as its 'IOException', since a client told that a path is absent
+-- caches the answer.
 readNarInfo :: FileStore -> Text -> IO (Maybe ByteString)
 readNarInfo fs hashKey = case sanitizePath hashKey of
   Nothing -> pure Nothing
-  Just safe -> readIfExists (fsRoot fs </> narinfoSubdir </> safe)
+  Just safe -> ifPresent (BS.readFile (fsRoot fs </> narinfoSubdir </> safe))
 
 -- | Write a narinfo by its store path hash.
 --
@@ -359,13 +360,13 @@ removeNarInfo fs hashKey = case sanitizePath hashKey of
 -- NAR operations
 -- ---------------------------------------------------------------------------
 
--- | Read a NAR file by its filename. Returns 'Nothing' if absent.
---
--- Returns 'Nothing' for path components containing traversal sequences.
+-- | Read a NAR file by its filename: 'Nothing' when none is stored, as
+-- under a name 'sanitizePath' refuses.  Any other failure to read is
+-- thrown as its 'IOException'.
 readNar :: FileStore -> Text -> IO (Maybe ByteString)
 readNar fs fileName = case sanitizePath fileName of
   Nothing -> pure Nothing
-  Just safe -> readIfExists (fsRoot fs </> narSubdir </> safe)
+  Just safe -> ifPresent (BS.readFile (fsRoot fs </> narSubdir </> safe))
 
 -- | Write a NAR file by its filename.
 --
@@ -1053,9 +1054,10 @@ getCacheInfo fs =
 
 -- | Validate a path component for safe filesystem use via a positive allowlist.
 --
--- Accepts only non-empty names of @[A-Za-z0-9._+-]@ that do not start with a
--- dot, do not end with a dot (NTFS strips it, silently renaming the file),
--- and are not a Windows reserved device name. This rejects directory
+-- Accepts only non-empty names of @[A-Za-z0-9._+-]@, at most 255 long, the
+-- most a filesystem holds, that do not start with a dot, do not end with a
+-- dot (NTFS strips it, silently renaming the file), and are not a Windows
+-- reserved device name. This rejects directory
 -- separators, @.@\/@..@ traversal, dotfiles (including the temp-write prefix),
 -- NUL bytes, alternate-data-stream (@name:stream@) syntax, and device names
 -- like @nul@ - so a client-supplied hash or NAR filename can never escape the
@@ -1065,6 +1067,7 @@ getCacheInfo fs =
 sanitizePath :: Text -> Maybe FilePath
 sanitizePath txt
   | T.null txt = Nothing
+  | T.length txt > maxFileNameLength = Nothing
   | T.isPrefixOf "." txt = Nothing
   | T.any (not . isSafeChar) txt = Nothing
   | isReservedDeviceName keyBytes = Nothing
@@ -1155,19 +1158,3 @@ ignoringExceptions action = action `catch` silenceException
   where
     silenceException :: IOException -> IO ()
     silenceException _ = pure ()
-
--- | Read a file if it exists, returning 'Nothing' otherwise.
---
--- Any I/O error (bad permissions, a race with deletion, a name that slips
--- through validation) is treated as absence rather than propagating and
--- crashing the request handler.
-readIfExists :: FilePath -> IO (Maybe ByteString)
-readIfExists path = readExisting `catch` ignoreIOError
-  where
-    readExisting = do
-      exists <- doesFileExist path
-      if exists
-        then Just <$> BS.readFile path
-        else pure Nothing
-    ignoreIOError :: IOException -> IO (Maybe ByteString)
-    ignoreIOError _ = pure Nothing
